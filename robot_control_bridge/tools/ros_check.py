@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""ROS 侧只读自检：话题存在性、发布/订阅者数量、消息类型、状态缓存。
+"""ROS 侧只读自检：话题存在性、发布/订阅者数量、消息类型。
+
+Mini Pi 版：没有 /sim2real_state_info，运行态看 /fsm_state；
+四个状态量的遥测源是 /battery_{level,voltage,current,temperature}。
 
 只读，不发布、不调用服务。用法：
   python3 tools/ros_check.py
@@ -17,15 +20,22 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."
 import control_protocol as proto  # noqa: E402
 
 CHECK_TOPICS = [
-    "/sim2real_state_info",
+    "/fsm_state",
+    "/battery_level",
+    "/battery_voltage",
+    "/battery_current",
+    "/battery_temperature",
     "/cmd_vel",
     "/joy_msg",
     "/joy",
+    "/cmd_vel_teleop",
+    "/joy_msg_teleop",
     "/cmd_vel_web",
     "/joy_msg_web",
     "/cmd_vel_mux_dryrun",
     "/joy_msg_mux_dryrun",
     "/control_bridge/status",
+    "/sim2real_master_node/rbt_state",
 ]
 
 
@@ -53,12 +63,19 @@ def main():
     for topic in CHECK_TOPICS:
         entry = table.get(topic)
         if entry is None:
-            print("[--] %-26s absent" % topic)
+            print("[--] %-30s absent" % topic)
             continue
         print(
-            "[ok] %-26s pubs=%s subs=%s"
+            "[ok] %-30s pubs=%s subs=%s"
             % (topic, entry["pubs"] or "-", entry["subs"] or "-")
         )
+
+    nodes = set()
+    for entry in table.values():
+        nodes.update(entry["pubs"])
+        nodes.update(entry["subs"])
+    for name in ("/sim2real_master_node", "/joy_teleop", "/joy_node", "/cmd_vel_mux", "/control_bridge"):
+        print("[%s] node %s" % ("ok" if name in nodes else "--", name))
 
     try:
         from sim2real_msg.msg import Joy
@@ -75,8 +92,8 @@ def main():
         print("[warn] sim2real_master package not found: %s" % exc)
 
     token = os.environ.get("WONDERMEET_BRIDGE_TOKEN", "").strip()
-    print("[ok] token in env: %s" % ("yes" if len(token) >= 32 else "no"))
-    print("[ok] protocol constants: schema=%s brand=%s" % (proto.SCHEMA, proto.BRAND))
+    print("[ok] token in env: %s" % ("yes" if len(token) >= 32 else "no (bridge reads ~/.config/wondermeet/bridge_token)"))
+    print("[ok] protocol constants: schema=%s brand=%s states=%s" % (proto.SCHEMA, proto.BRAND, ",".join(proto.STATES)))
     return 0
 
 

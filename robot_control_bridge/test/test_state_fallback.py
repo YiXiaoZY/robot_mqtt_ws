@@ -2,9 +2,9 @@
 # -*- coding: utf-8 -*-
 """control_protocol.fsm_fallback_state 单元测试。
 
-背景：厂商的 /sim2real_state_info 只在状态切换时发布、没有 latch，
-控制桥若在切换之后启动就永远拿不到行为状态，move/action 会被误拒。
-这里锁定 /fsm_state 兜底规则，防止哪天被"顺手放宽"成危险值。
+背景：Mini Pi 没有 /sim2real_state_info，运行态只能靠 /fsm_state；
+fsm 5/6/7 才允许当 running 放行 move，其余一律拒绝（fail-closed）。
+这里锁定兜底规则，防止哪天被"顺手放宽"成危险值。
 """
 
 import os

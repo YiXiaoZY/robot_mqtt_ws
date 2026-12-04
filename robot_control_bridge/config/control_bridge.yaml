@@ -1,15 +1,15 @@
-# WonderMeet 控制桥 v1（Mini Hi_Plus）
-# 话题/协议见 docs/v1_plan.md；本文件只放本机可调参数。
-device_number: "HT-004"
+# WonderMeet 控制桥 v1（Mini Pi）
+# 协议/话题见 docs/v1_plan.md；本文件只放本机可调参数。
+device_number: "HT-001"
 brand: "hightorque"
-model: "Mini Hi_Plus"
+model: "Mini Pi"
 schema: "wondermeet.control.v1"
 topic_prefix: "wondermeet/robot"
 
 # 留空则依次读 env WONDERMEET_BRIDGE_TOKEN、~/.config/wondermeet/bridge_token
 token_file: ""
 
-# true = 只做验签/校验/日志，不向任何运动话题发布（联调第一阶段必须为 true）
+# true = 只做验签/校验/日志，不向任何运动话题发布（首次部署建议先 true）
 dry_run: true
 
 mqtt:
@@ -21,79 +21,52 @@ mqtt:
   username_env: "WONDERMEET_MQTT_USERNAME"
   password_env: "WONDERMEET_MQTT_PASSWORD"
 
-# 平台 speed 永远是 "default"，这里就是"default"对应的本机速度（m/s、rad/s）
-# 上限参考 amp.yaml：x∈[-0.8,0.8] 普通 / 1.5 boost，y∈[-0.5,0.5]，yaw∈[-1.57,1.57]
-# 实测：amp 步态对过小的速度指令不响应（近似死区），
-#   vx < 0.30 不走、|vy| < 0.30 不横移、|wz| < 0.85 基本不转。故取略高于死区的值。
+# 平台 speed 永远是 "default"，这里就是"default"对应的本机速度（m/s、rad/s）。
+# Mini Pi 是 12 自由度小四边形，步态速度上限比 Plus 低；先按 Plus 的实测值起，
+# 联调时若出现"收到指令但不动/过冲"，只改这一段即可。
 speeds:
-  forward: 0.35
-  backward: 0.35
-  strafe: 0.45
-  turn: 1.20
+  forward: 0.30
+  backward: 0.30
+  strafe: 0.35
+  turn: 1.00
   boost_z: 1.0
 
-# ---- 群控（2026-12-04 左转/右转施工）----
-# 群控会话的 session_id 以 "group-" 开头，每次按住刷新都是新会话、不建立租约；
-# 机器人侧只接受原地转向 turn_left/turn_right，其余方向一律丢弃。
-group:
-  turn_only: true
-  # 群控每 300ms 刷新一次会话，new session 日志在此窗口内合并
-  session_log_s: 5.0
-
 timeouts:
+  # move 的有效期：平台按住时 300ms 一条，800ms 没续上就零速
   move_ttl_ms: 800
   state_ttl_ms: 30000
   stop_ttl_ms: 5000
-  # 平台动作 TTL（issued_at -> expires_at 间距 10s，桥上再兜底一次）
-  action_ttl_ms: 10000
   session_idle_s: 3.0
-  state_settle_s: 1.8
-  state_verify_retries: 1
   publish_hz: 20
   clock_skew_warn_s: 1.0
 
-# 动作执行器（dance-1 = 厂商内置 byd_bb "fantastic baby"）
-actions:
-  # 注入 /joy_msg_web 的组合键帧数；厂商 joyCallback 命中后会 reset 缓存，
-  # 单帧足够，多发只会刷 "already looping, ignoring"。
-  pulse_count: 1
+# ---- 四个姿态动作（站立/解锁/锁定/蹲下）----
+# Mini Pi 底座只发 /fsm_state，没有动作完成回执，所以这里不做"发完校验"，
+# 只保证厂商组合键脉冲的语义正确：
+#   站立 stand  -> start ×1      （厂商 joyCallback 内部 sleep 1.5s）
+#   蹲下 crouch -> rb    ×1      （同上）
+#   解锁 unlock -> lb    ×2      （厂商 lb 用沿检测，两条恰好切换一次）
+#   锁定 lock   -> lb    ×2
+states:
+  # 同一组合键两条帧之间的间隔
   pulse_period_s: 0.06
-  # 动作启动前先给 0.25s 零速，确保没有残留速度
+  # 发脉冲前先给零速，清掉残留运动指令
   zero_hold_s: 0.25
-  dance_1:
-    # 厂商 byd_bb：motion_len 1000.2 帧、loop=false、back_to_walk=true。
-    # 30s 为初值，联调时按实测时长标定（到点只释放动作锁，不下发任何停止）。
-    duration_s: 30.0
-    max_s: 45.0
-
-# 手柄组合键 lt+rt+十字键上（需求 6.4）。
-# 默认订阅映射后的 /joy_msg_teleop：厂商判定的是 sim2real_msg/Joy 上的精确值
-# （lt/rt < -0.5、dpad_vertical == +1.0），直接从同源话题判定最不容易出错。
-# 需要按原始 /joy 判定位时把 source 改成 "raw"，并用下面的轴下标。
-joy:
-  enabled: true
-  source: "joy_msg"        # joy_msg | raw
-  topic: "/joy_msg_teleop" # source=raw 时一般是 "/joy"
-  lt_index: 2
-  rt_index: 5
-  dpad_up_index: 7
-  pressed_threshold: 0.5
-  debounce_ms: 80
-  min_interval_ms: 1500
+  # 脉冲发完后的收尾静默（期间继续零速，可被 STOP 立即打断）
+  settle_s: 0.6
 
 status:
-  # 状态心跳周期；cmd_vel_mux 用它判断"桥还活着"（从而接管组合键）
+  # /control_bridge/status 心跳；只给现场排查/rosbag 用
   heartbeat_s: 2.0
 
-# 行为状态来源。/sim2real_state_info 只在状态切换时发布一次、无 latch：
-# 控制桥晚于切换启动时会一直拿到 None，move/action 会被"need running"误拒。
-# /fsm_state 是重复发布的模式机，用它兜底（只认 EXEC_DEFAULT/CUSTOM/REMOTE）。
+# 行为状态来源：Mini Pi 只有 /fsm_state（20Hz 重复发布），用它判断
+# "策略是否在跑"（EXEC_DEFAULT/CUSTOM/REMOTE）。没有 /sim2real_state_info。
 state:
   fsm_fallback: true
   fsm_timeout_s: 3.0
 
+fsm_topic: "/fsm_state"
+
 topics:
   cmd_vel_web: "/cmd_vel_web"
   joy_msg_web: "/joy_msg_web"
-  fsm_state: "/fsm_state"
-  state_info: "/sim2real_state_info"

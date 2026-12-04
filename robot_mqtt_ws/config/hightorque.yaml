@@ -1,34 +1,36 @@
+# 遥测桥（Mini Pi）：只读上行 /fsm_state + 四个电池量。
+# 平台靠它判断设备是否 online，接管前必须已经在发。
 fsm_mqtt_bridge:
-  device_number: "HT-004"
+  device_number: "HT-001"
   schema: "wondermeet.hightorque.v1"
   brand: "hightorque"
-  model: "Mini Hi_Plus"
+  model: "Mini Pi"
 
   mqtt_host: "192.168.1.128"
   mqtt_port: 1883
   topic_prefix: "wondermeet/robot"
 
   fsm_topic: "/fsm_state"
+
+  # ---- 四个状态量 ----
   battery_level_topic: "/battery_level"
-  battery_current_topic: "/battery_current"
   battery_voltage_topic: "/battery_voltage"
+  battery_current_topic: "/battery_current"
   battery_temperature_topic: "/battery_temperature"
+
   # BMS 错误帧（CAN 0x06/0x02）的 data[0] 是按 int8 转发的一个字节，
   # 0xB3 会被显示成 -77，并不是真正的错误码；默认不订阅，避免平台常驻
   # "BMS error code -77" 警报。需要恢复时加回下面这行即可：
   # bms_error_topic: "/bms_error"
   diagnostics_topic: "/diagnostics"
-  # 语义状态源（站立/待机/运行/跌倒恢复…），上报前翻译成中文
-  state_info_topic: "/sim2real_state_info"
-  # 0 = 不超时淘汰（该话题只在状态切换时发布）
-  state_info_timeout: 0.0
 
+  # Mini Pi 底座不发布 /sim2real_state_info，运行状态只用 /fsm_state 的中文名。
   publish_period: 1.0
   fsm_timeout: 3.0
   min_publish_interval: 0.2
 
-    # 上报给平台的自身 IP；
-  source_ip: "192.168.1.134"
+  # 上报给平台的自身 IP；留空则由 broker 连通性自动探测
+  source_ip: "192.168.1.131"
 
   # 留空时读取 ~/.config/wondermeet/bridge_token
   token_file: ""

@@ -7,12 +7,12 @@
 # 产物:
 #   <输出目录>/wondermeet_robot_<设备号>_<时间戳>.tar.gz
 #   ├── robot_mqtt_ws/src/...            三个包（不含 build/devel/__pycache__）
-#   ├── extras/joy.yaml                  已改造过的两个话题名（目标机直接覆盖两份）
+#   ├── extras/joy.yaml                  已改造过的两个话题名（目标机覆盖 install 里那份）
 #   ├── extras/systemd/*.service         开机自启单元（目标机按需改设备号）
 #   └── MANIFEST.txt                     来源/时间/设备号/sha256
 set -eu
 
-WS=/home/hightorque/robot_mqtt_ws
+WS="${WS:-/home/hightorque/robot_mqtt_ws}"
 OUT="${1:-/tmp}"
 DEVICE="${2:-HT-XXX}"
 STAMP=$(date +%Y%m%d-%H%M)
@@ -26,19 +26,28 @@ mkdir -p "${OUT}"
 echo "== 1/4 收集源码 =="
 mkdir -p "${STAGE}/${NAME}/robot_mqtt_ws"
 tar -C "${WS}" -cf - \
-    --exclude='*/__pycache__' --exclude='*.pyc' --exclude='*.tmp' \
+    --exclude='*/__pycache__' --exclude='*.pyc' --exclude='*.tmp' --exclude='*/.git' \
     src | tar -C "${STAGE}/${NAME}/robot_mqtt_ws" -xf -
 
 echo "== 2/4 收集 extras =="
 mkdir -p "${STAGE}/${NAME}/extras/systemd"
-JOY=/home/hightorque/sim2real/src/sim2real_master/joy.yaml
-if [ -f "${JOY}" ] && grep -q "/joy_msg_teleop" "${JOY}"; then
+# Mini Pi 的厂商 joy.yaml 只有 install 空间一份（没有 src 副本）
+JOY=""
+for candidate in \
+    /home/hightorque/install/share/sim2real_master/joy.yaml \
+    /home/hightorque/sim2real/install/share/sim2real_master/joy.yaml; do
+    if [ -f "${candidate}" ]; then
+        JOY="${candidate}"
+        break
+    fi
+done
+if [ -n "${JOY}" ] && grep -q "/joy_msg_teleop" "${JOY}"; then
     cp "${JOY}" "${STAGE}/${NAME}/extras/joy.yaml"
-    echo "   joy.yaml（已改造）"
+    echo "   joy.yaml（已改造，来源 ${JOY}）"
 else
-    echo "[warn] ${JOY} 未改造，extras 里不放 joy.yaml" >&2
+    echo "[warn] 未找到已改造的 joy.yaml，extras 里不放；目标机用 tools/patch_joy_yaml.sh 改造" >&2
 fi
-for u in /home/hightorque/robot_mqtt_ws/src/robot_bringup/systemd/*.service; do
+for u in "${WS}"/src/robot_bringup/systemd/*.service; do
     [ -e "${u}" ] || continue
     cp "${u}" "${STAGE}/${NAME}/extras/systemd/"
     echo "   $(basename "${u}")"

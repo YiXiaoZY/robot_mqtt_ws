@@ -1,4 +1,20 @@
 #!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""遥测桥（Mini Pi）：ROS 话题 -> MQTT 上行，只读、不发布任何 ROS 话题。
+
+上行内容就是平台要的「四个状态量」+ 运行状态：
+    /battery_level        -> battery_percent
+    /battery_voltage      -> battery_voltage
+    /battery_current      -> battery_current
+    /battery_temperature  -> battery_temperature / temperature
+加上 /fsm_state 的运行状态（EXEC_DEFAULT 等）与 /diagnostics 故障。
+
+Mini Pi 与 Plus 的差别：
+  - 底座不发布 /sim2real_state_info，也没有动作完成回执，
+    因此 operating_state 只用 /fsm_state 的中文名。
+  - /battery_current、/battery_temperature 在 Mini Pi 上确实在发（power_node）。
+"""
+
 import hashlib
 import hmac
 import ipaddress
@@ -7,7 +23,6 @@ import math
 import os
 import re
 import socket
-import struct
 import threading
 import time
 from datetime import datetime, timezone
@@ -15,7 +30,6 @@ from datetime import datetime, timezone
 import paho.mqtt.client as mqtt
 import rospy
 from diagnostic_msgs.msg import DiagnosticArray
-from sensor_msgs.msg import JointState
 from std_msgs.msg import Float32, Int8, Int32, UInt8
 
 
@@ -60,56 +74,9 @@ FSM_NAMES_ZH = {
     16: "开发模式执行中",
 }
 
-# /sim2real_state_info 里 sim2real::State 的 toString() 原值 -> 中文。
-# 这套状态机才是机器人实际的行为状态（站立/待机/运行/跌倒恢复……）。
-STATE_NAMES_ZH = {
-    "init": "初始化",
-    "standing": "站立中",
-    "standby": "待机",
-    "running": "运行中",
-    "sitting": "下蹲中",
-    "pre up": "起立准备",
-    "uping": "起立中",
-    "lying": "躺下中",
-    "lie down": "已躺下",
-    "single trajectory": "执行单一动作",
-    "multiple trajectory": "执行多动作",
-    "series trajectory": "执行动作序列",
-    "pre policy change": "策略切换准备",
-    "post policy change": "策略切换收尾",
-    "low battery": "低电量保护",
-    "pre running": "进入运行准备",
-    "unknown": "未知",
-}
 
-
-def decode_state_info(raw):
-    """解析 sim2real_msg/StateInfo（Header + state + policy_name + policy_file_name）。
-
-    不用 sim2real_msg 的 Python 消息类：本节点通常只 source 了 catkin 工作空间，
-    PYTHONPATH 里没有 sim2real 的 msg 包，直接 import 会失败。
-    """
-    try:
-        struct.unpack_from("<III", raw, 0)  # Header: seq / stamp.secs / stamp.nsecs
-        offset = 12
-        fields = []
-        for _ in range(4):  # frame_id / state / policy_name / policy_file_name
-            (length,) = struct.unpack_from("<I", raw, offset)
-            offset += 4
-            fields.append(raw[offset:offset + length].decode("utf-8", "replace"))
-            offset += length
-    except (struct.error, IndexError):
-        return None, None
-    return (fields[1] or None), (fields[2] or None)
-
-
-def describe_state(sim_state, fsm_code, fsm_name):
-    """平台展示用的状态串：中文(原始值)。"""
-    if sim_state:
-        translated = STATE_NAMES_ZH.get(sim_state)
-        if translated:
-            return "{}({})".format(translated, sim_state)
-        return sim_state
+def describe_state(fsm_code, fsm_name):
+    """平台展示用的运行状态串：中文(FSM 英文名)。"""
     translated = FSM_NAMES_ZH.get(fsm_code)
     if translated:
         return "{}({})".format(translated, fsm_name)
@@ -167,10 +134,10 @@ class RobotMqttBridge:
         self.device_number = rospy.get_param("~device_number", "HT-001")
         self.schema = rospy.get_param("~schema", "wondermeet.hightorque.v1")
         self.brand = rospy.get_param("~brand", "hightorque")
-        self.model = rospy.get_param("~model", "Mini Hi")
+        self.model = rospy.get_param("~model", "Mini Pi")
 
-        self.mqtt_host = rospy.get_param("~mqtt_host", "192.168.1.113")
-        self.mqtt_port = int(rospy.get_param("~mqtt_port", 1884))
+        self.mqtt_host = rospy.get_param("~mqtt_host", "192.168.1.128")
+        self.mqtt_port = int(rospy.get_param("~mqtt_port", 1883))
         self.topic_prefix = rospy.get_param(
             "~topic_prefix", "wondermeet/robot"
         ).rstrip("/")
@@ -210,19 +177,8 @@ class RobotMqttBridge:
         )
         # BMS 错误字节默认不订阅（见 config 注释）；留空或删掉该参数即关闭。
         self.bms_error_topic = rospy.get_param("~bms_error_topic", "") or ""
-        self.error_joint_states_topic = rospy.get_param(
-            "~error_joint_states_topic", "/error_joint_states"
-        )
         self.diagnostics_topic = rospy.get_param(
             "~diagnostics_topic", "/diagnostics"
-        )
-        # 语义状态（站立/待机/运行/跌倒恢复…），翻译后上报给平台。
-        self.state_info_topic = rospy.get_param(
-            "~state_info_topic", "/sim2real_state_info"
-        )
-        # 该话题只在状态切换时发布，默认不做超时淘汰；>0 时按秒数判为过旧并回退 FSM。
-        self.state_info_timeout = float(
-            rospy.get_param("~state_info_timeout", 0.0)
         )
 
         self.cache = {
@@ -234,9 +190,6 @@ class RobotMqttBridge:
             "battery_temperature": None,
             "bms_error_raw": None,
             "faults": [],
-            "sim_state": None,
-            "sim_state_at": None,
-            "policy_name": None,
         }
         self.last_sent_fsm = None
         self.last_sent_at = 0.0
@@ -279,13 +232,6 @@ class RobotMqttBridge:
                 self.on_diagnostics,
                 queue_size=10,
             ),
-            # 语义状态：用 AnyMsg 收原始字节，避免依赖 sim2real_msg 的 Python 包。
-            rospy.Subscriber(
-                self.state_info_topic,
-                rospy.AnyMsg,
-                self.on_state_info,
-                queue_size=10,
-            ),
         ]
 
         # BMS 错误字节只在配置了话题时才订阅。该字节是 CAN 0x06/0x02 帧的
@@ -305,7 +251,9 @@ class RobotMqttBridge:
         )
         rospy.on_shutdown(self.shutdown)
 
-        rospy.loginfo("MQTT bridge publishing to %s", self.topic)
+        rospy.loginfo(
+            "MQTT bridge publishing to %s (model=%s)", self.topic, self.model
+        )
 
     def _make_mqtt_client(self):
         client_id = "{}-telemetry".format(self.device_number)
@@ -425,26 +373,6 @@ class RobotMqttBridge:
             ]
             self.cache["faults"] = (existing + faults)[:100]
 
-    def on_state_info(self, msg):
-        state, policy_name = decode_state_info(msg._buff)
-        if not state:
-            return
-        with self.lock:
-            previous_state = self.cache["sim_state"]
-            previous_policy = self.cache["policy_name"]
-            self.cache["sim_state"] = state
-            self.cache["sim_state_at"] = time.monotonic()
-            if policy_name:
-                self.cache["policy_name"] = policy_name
-            changed = state != previous_state or (
-                policy_name and policy_name != previous_policy
-            )
-        if changed:
-            rospy.loginfo(
-                "sim2real state -> %s (policy=%s)", state, policy_name or "-"
-            )
-            self._publish_if_due(force=True)
-
     def on_heartbeat(self, _event):
         self._publish_if_due(force=True)
 
@@ -462,25 +390,13 @@ class RobotMqttBridge:
         if fsm_seen_at is None or now_mono - fsm_seen_at > self.fsm_timeout:
             return None
 
-        sim_state = data["sim_state"]
-        if (
-            self.state_info_timeout > 0.0
-            and sim_state is not None
-            and data["sim_state_at"] is not None
-            and now_mono - data["sim_state_at"] > self.state_info_timeout
-        ):
-            sim_state = None
-
         battery_temperature = data["battery_temperature"]
-        # No separate BMS temperature topic is available; report null.
-        bms_temperature = None
-        usable_temperatures = [
-            value
-            for value in (battery_temperature, bms_temperature)
-            if value is not None and -50.0 <= value <= 200.0
-        ]
+        # Mini Pi 没有独立的 BMS 温度话题；battery_temperature 就是唯一温度。
         temperature = (
-            max(usable_temperatures) if usable_temperatures else None
+            battery_temperature
+            if battery_temperature is not None
+            and -50.0 <= battery_temperature <= 200.0
+            else None
         )
 
         faults = data["faults"][:100]
@@ -501,13 +417,12 @@ class RobotMqttBridge:
         ).replace("+00:00", "Z")
 
         fsm_name = FSM_NAMES.get(code, "UNKNOWN")
-        operating_state = describe_state(sim_state, code, fsm_name)
         state = {
             "observed_at": observed_at,
             "battery_percent": data["battery_percent"],
             "temperature": temperature,
-            "temperature_source": "battery_or_bms_max",
-            "operating_state": operating_state,
+            "temperature_source": "battery",
+            "operating_state": describe_state(code, fsm_name),
             "health_status": health_status,
             "faults": faults,
             "battery_current": data["battery_current"],
@@ -516,9 +431,10 @@ class RobotMqttBridge:
             "battery_bms_temperature": None,
             "bms_error_raw": data["bms_error_raw"],
             "diagnostic_scope": (
-                "ROS1 /fsm_state、sim2real_state_info、battery、diagnostics"
+                "ROS1 /fsm_state、/battery_level、/battery_voltage、"
+                "/battery_current、/battery_temperature、/diagnostics"
                 + ("、bms_error" if self.bms_error_topic else "")
-                + "；高擎原始字段按话题上传。"
+                + "；Mini Pi 无 /sim2real_state_info。"
             ),
         }
         payload = {

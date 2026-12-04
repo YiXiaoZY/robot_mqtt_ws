@@ -1,12 +1,18 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""wondermeet.control.v1 纯协议工具。
+"""wondermeet.control.v1 纯协议工具（Mini Pi 版）。
 
 本模块刻意不依赖 ROS / MQTT，便于单元测试：
   - 外层信封验签（HMAC-SHA256 over payload 原始 UTF-8 字节）
   - 内层字段校验（schema / brand / model / device_number / command）
   - TTL 计算（min(接收时间+TTL, expires_at)）
   - 平台动作 -> Twist / Joy 脉冲的映射
+
+与 Mini Hi_Plus 版的差异（2026-12-04 Mini Pi 适配）：
+  - 底座不发布 /sim2real_state_info，只有 /fsm_state；姿态动作没有“做完校验”，
+    只发脉冲并记录，不阻塞、不重试。
+  - 不做群控（没有 group- 会话），move 放行只看 TTL 与 stop 水位。
+  - 不做 dance-1 等组合键动作（Mini Pi 无动作库/配置）。
 """
 
 import datetime
@@ -20,16 +26,7 @@ BRAND = "hightorque"
 ACTION_MOVE = "move"
 ACTION_STATE = "state"
 ACTION_STOP = "stop"
-ACTION_ACTION = "action"
-ACTIONS = (ACTION_MOVE, ACTION_STATE, ACTION_STOP, ACTION_ACTION)
-
-# 平台侧动作白名单（对应 capabilities.actions）。新增动作时这里和
-# control_bridge 的 run_action 分派表必须一起改；未知 action_id 一律丢弃并告警。
-ACTION_IDS = ("dance-1",)
-ACTION_LABELS = {"dance-1": "跳舞1"}
-# 平台下发的动作 TTL：issued_at 与 expires_at 相差 10s（见需求 6.2），
-# 桥上再按本值兜底一次 min(TTL, expires_at)。
-ACTION_TTL_S = 10.0
+ACTIONS = (ACTION_MOVE, ACTION_STATE, ACTION_STOP)
 
 DIRECTIONS = (
     "forward",
@@ -40,23 +37,13 @@ DIRECTIONS = (
     "turn_right",
 )
 
-# ---- 群控（2026-12-04 左转/右转施工）----
-# 平台群控每次按住刷新都会新建会话，session_id 形如 "group-<随机串>"，
-# sequence 每批从 1 开始；群控不建立租约，运动只由短 TTL 的 move 维持。
-GROUP_SESSION_PREFIX = "group-"
-GROUP_DIRECTIONS = ("turn_left", "turn_right")
-
-
-def is_group_session(session_id):
-    """session_id 是否属于群控批次（"group-" 前缀）。"""
-    return str(session_id or "").startswith(GROUP_SESSION_PREFIX)
-
-
-def is_group_direction(direction):
-    return direction in GROUP_DIRECTIONS
-
-
 STATES = ("stand", "unlock", "lock", "crouch")
+STATE_LABELS = {
+    "stand": "站立",
+    "unlock": "解锁",
+    "lock": "锁定",
+    "crouch": "蹲下",
+}
 
 SPEED_DEFAULT = "default"
 EMERGENCY_SESSION = "emergency-stop"
@@ -66,15 +53,9 @@ MAX_SESSION_ID_LEN = 64
 MIN_SESSION_ID_LEN = 8
 MAX_SEQUENCE = 2 ** 31 - 1
 
-# 站在地上但未使能行走的两种状态都算“已站立”
-STANDING_STATES = frozenset(("standing", "standby"))
-SITTING_STATES = frozenset(("sitting", "lie down", "lying"))
-
-# ---- /fsm_state（std_msgs/Int32）兜底 ----
-# 厂商的 /sim2real_state_info 只在状态切换时发布一次，没有 latch：
-# 控制桥如果在那次切换之后才启动，就永远收不到状态，于是 move/action 全被
-# 门控拒掉（日志 "robot state=None (need running)"）。/fsm_state 是节流/重复
-# 发布的模式机，可以拿来做兜底。
+# ---- /fsm_state（std_msgs/Int32）----
+# Mini Pi 底座没有 /sim2real_state_info，唯一的运行状态来源是 /fsm_state。
+# 只有“正在执行行走策略”的三个模式才视为 running（/cmd_vel 在这些模式下生效）。
 FSM_NAMES = {
     0: "INIT",
     1: "ERROR",
@@ -95,7 +76,6 @@ FSM_NAMES = {
     16: "EXEC_DEVELOP",
 }
 
-# 只有“正在执行行走策略”的三个模式才视为 running（/cmd_vel 在这些模式下生效）。
 # PROTECTION_SHUTDOWN(8) 及其它模式一律不兜底 —— 宁可拒绝，不可误动作。
 FSM_EXECUTING_STATES = {5: "running", 6: "running", 7: "running"}
 
@@ -200,13 +180,6 @@ def verify_envelope(raw, secret, max_bytes=MAX_ENVELOPE_BYTES):
     return inner, payload
 
 
-def _require_str(container, key, code, label):
-    value = container.get(key)
-    if not isinstance(value, str):
-        raise ProtocolError(code, "%s must be a string" % label)
-    return value
-
-
 def _check_session_id(value):
     if not isinstance(value, str):
         raise ProtocolError("bad_session", "session_id must be a string")
@@ -224,7 +197,7 @@ def validate_command(inner, device_number, brand=BRAND, model=None, schema=SCHEM
     """校验内层报文，返回归一化后的 command dict。
 
     返回字段：session_id / sequence / action / issued_at / expires_at /
-              direction（move）/ state（state）/ action_id（action）/ speed
+              direction（move）/ state（state）/ speed
     """
     if not isinstance(inner, dict):
         raise ProtocolError("bad_json", "inner payload must be an object")
@@ -267,16 +240,11 @@ def validate_command(inner, device_number, brand=BRAND, model=None, schema=SCHEM
         "expires_at": expires_at,
         "direction": None,
         "state": None,
-        "action_id": None,
         "speed": command.get("speed"),
     }
 
     direction = command.get("direction")
     state = command.get("state")
-    action_id = command.get("action_id")
-
-    if action != ACTION_ACTION and action_id is not None:
-        raise ProtocolError("bad_command", "%s must not carry action_id" % action)
 
     if action == ACTION_MOVE:
         if direction not in DIRECTIONS:
@@ -294,16 +262,6 @@ def validate_command(inner, device_number, brand=BRAND, model=None, schema=SCHEM
         if normalized["speed"] not in (None, SPEED_DEFAULT):
             raise ProtocolError("bad_speed", 'state speed must be absent or "default"')
         normalized["state"] = state
-    elif action == ACTION_ACTION:
-        if direction is not None or state is not None:
-            raise ProtocolError("bad_command", "action must not carry direction/state")
-        if not isinstance(action_id, str) or action_id not in ACTION_IDS:
-            raise ProtocolError(
-                "bad_action_id", "unsupported action_id: %r" % (action_id,)
-            )
-        if normalized["speed"] not in (None, SPEED_DEFAULT):
-            raise ProtocolError("bad_speed", 'action speed must be absent or "default"')
-        normalized["action_id"] = action_id
     else:  # stop
         if direction is not None or state is not None:
             raise ProtocolError("bad_command", "stop must not carry direction/state")
@@ -324,25 +282,17 @@ def remaining_ttl(expires_at, ttl_seconds, now=None):
     return min(float(ttl_seconds), remaining)
 
 
-def evaluate_move(command, move_ttl, last_stop_issued_at=None,
-                  turn_only_group=True, now=None):
+def evaluate_move(command, move_ttl, last_stop_issued_at=None, now=None):
     """move 指令放行判定（纯函数，桥与单测共用）。
 
-    判定顺序取 docs/2026-12-04.md §2.3：
-      1. 群控会话（group-）只允许原地转向；单机接管（web- 会话）不受限；
-      2. expires_at 已过期 -> 丢弃；
-      3. issued_at 不晚于最近一次 stop -> 丢弃，防止松开后又被旧报文带起来。
+    判定顺序：
+      1. expires_at 已过期 -> 丢弃；
+      2. issued_at 不晚于最近一次 stop -> 丢弃，防止松开后又被旧报文带起来。
 
     返回 (reason, remaining)：
       reason is None 表示放行，remaining 为看门狗剩余秒数；
-      否则 reason ∈ {"group_direction", "expired", "after_stop"}。
+      否则 reason ∈ {"expired", "after_stop"}。
     """
-    if (
-        turn_only_group
-        and is_group_session(command["session_id"])
-        and not is_group_direction(command["direction"])
-    ):
-        return "group_direction", 0.0
     remaining = remaining_ttl(command["expires_at"], move_ttl, now=now)
     if remaining <= 0.0:
         return "expired", 0.0
@@ -381,7 +331,10 @@ def joy_pulse_for_state(state):
 
     为什么连发条数不同（厂商 joyCallback 的既有实现，见 docs/v1_plan.md §3.2）：
       - lb 用静态 lastSwitched 做沿检测，连续两条带 lb 的消息恰好翻转一次；
-      - start / rb 每条消息都会触发并 sleep 1500ms，只能发一条。
+      - start / rb 每条消息都会触发并 sleep 1500ms（站立/蹲下动作），只能发一条。
+
+    Mini Pi 上底座没有状态回执，这里只负责“按厂商语义发对脉冲”，
+    不校验结果，也不重试（重发 start/rb 会把厂商的动作打断）。
     """
     fields = {"lt": -1.0, "rt": -1.0}
     if state == "stand":
@@ -394,80 +347,6 @@ def joy_pulse_for_state(state):
         fields["lb"] = 1.0
         return fields, 2
     raise ProtocolError("bad_state", "unknown state: %r" % (state,))
-
-
-def expected_state_strings(state):
-    """动作完成后 /sim2real_state_info.state 的可接受取值。"""
-    if state == "stand":
-        return frozenset(("standing", "standby"))
-    if state == "crouch":
-        return SITTING_STATES
-    if state == "unlock":
-        return frozenset(("running",))
-    if state == "lock":
-        return frozenset(("standing", "standby"))
-    raise ProtocolError("bad_state", "unknown state: %r" % (state,))
-
-
-# --------------------------------------------------------------------- 动作
-# dance-1 = 厂商内置动作 byd_bb（remark: "fantastic baby"），
-# 触发语义反汇编自 sim2real_master_node::DefaultControllerNode::joyCallback
-# （详见 docs/dance1.md §1，结论与现场配置 custom_action.yaml 一致）：
-#   - lt 按下 <=> lt < -0.5；rt 同理 <-0.5
-#   - dpu 按下 <=> dpad_vertical == +1.0；dpl/dpr/dpd 分别是 +1/-1/-1
-#   - 按下集合拼成的键串必须与配置 key "lt+rt+dpu" 完全相等，
-#     多按任何其他键（a/b/x/y/lb/rb/back/start/center/L/R）都不匹配。
-COMBO_PRESS_NEG = -0.5
-COMBO_DPAD_UP = 1.0
-COMBO_DPAD_HORIZONTAL = "dpad_horizontal"
-COMBO_OTHER_FIELDS = (
-    "a",
-    "b",
-    "x",
-    "y",
-    "lb",
-    "rb",
-    "back",
-    "start",
-    "center",
-    "L",
-    "R",
-)
-
-
-def dance1_joy_fields():
-    """dance-1 注入到 /joy_msg_web 的字段（其余字段保持 0.0）。
-
-    只发一条即可：厂商 joyCallback 命中后会把内部 Joy 缓存 reset，
-    连发多条只会刷出 "already looping, ignoring" 日志。
-    """
-    return {"lt": -1.0, "rt": -1.0, "dpad_vertical": COMBO_DPAD_UP}
-
-
-def is_dance_combo(joy, threshold=0.5, dpad_eps=0.1):
-    """一条 sim2real_msg/Joy 是否命中 lt+rt+dpu（与厂商判定等价）。
-
-    threshold 用 0.5：扳机按住时字段为 -1.0，按键为 1.0，
-    十字键为 ±1.0，正常回中为 0.0，留足够余量。
-    """
-    def value(name):
-        return float(getattr(joy, name, 0.0))
-
-    if value("lt") > -threshold or value("rt") > -threshold:
-        return False
-    if abs(value("dpad_vertical") - COMBO_DPAD_UP) > dpad_eps:
-        return False
-    if abs(value(COMBO_DPAD_HORIZONTAL)) > threshold:
-        return False
-    for name in COMBO_OTHER_FIELDS:
-        if abs(value(name)) > threshold:
-            return False
-    return True
-
-
-def action_ttl(expires_at, issued_at=None, ttl_seconds=ACTION_TTL_S, now=None):
-    """动作 TTL：min(ACTION_TTL_S, expires_at - now)，issued_at 只用于日志。"""
-    return remaining_ttl(expires_at, ttl_seconds, now=now)
 
 
 def mask_session(session_id):

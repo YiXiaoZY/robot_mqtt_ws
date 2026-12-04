@@ -7,7 +7,7 @@
 
 用法：
   python3 tools/fake_platform.py --preset basic
-  python3 tools/fake_platform.py --topic wondermeet/robot/HT-004/control --preset basic --yes
+  python3 tools/fake_platform.py --topic wondermeet/robot/HT-001/control --preset basic --yes
 """
 
 import argparse
@@ -21,7 +21,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."
 
 import control_protocol as proto  # noqa: E402
 
-DEFAULT_TOPIC = "wondermeet/robot/selftest/HT-004/control"
+DEFAULT_TOPIC = "wondermeet/robot/selftest/HT-001/control"
 
 
 def load_token(path):
@@ -73,8 +73,8 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--host", default="192.168.1.128")
     parser.add_argument("--port", type=int, default=1883)
-    parser.add_argument("--device", default="HT-004")
-    parser.add_argument("--model", default="Mini Hi_Plus")
+    parser.add_argument("--device", default="HT-001")
+    parser.add_argument("--model", default="Mini Pi")
     parser.add_argument("--topic", default=DEFAULT_TOPIC)
     parser.add_argument("--token-file", default="")
     parser.add_argument(

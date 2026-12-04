@@ -19,8 +19,8 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."
 import control_protocol as proto  # noqa: E402
 
 SECRET = b"x" * 48
-DEVICE = "HT-004"
-MODEL = "Mini Hi_Plus"
+DEVICE = "HT-001"
+MODEL = "Mini Pi"
 
 
 def utc(offset_seconds):
@@ -149,7 +149,7 @@ class ValidateTests(unittest.TestCase):
         for key, value in (
             ("schema", "wondermeet.control.v2"),
             ("brand", "other"),
-            ("model", "Mini Pi"),
+            ("model", "Mini Hi_Plus"),
             ("device_number", "HQ-999"),
         ):
             body = inner()

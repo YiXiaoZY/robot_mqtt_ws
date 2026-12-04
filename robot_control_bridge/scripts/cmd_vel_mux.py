@@ -8,6 +8,9 @@
   - 任何输入静默 >500ms -> 以 20Hz 输出零速（安全兜底）
   - 启动/收到 web 指令时通过 ROS master 校验没有第三方发布者
 
+Mini Pi 版没有 dance-1 组合键，所以不再丢弃手柄的 lt+rt+dpu 帧，
+也不需要订阅控制桥心跳。
+
 注意：output_enabled=false（默认）时只发 dry-run 话题，绝不碰真实运动话题。
 """
 
@@ -23,11 +26,8 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import rospy
 import rosgraph
 from geometry_msgs.msg import Twist
-from std_msgs.msg import String
 
 from sim2real_msg.msg import Joy
-
-import control_protocol as proto
 
 BUTTONS = (
     "a",
@@ -79,19 +79,6 @@ class CmdVelMux(object):
         self.input_timeout = float(rospy.get_param("~input_timeout_s", 0.5))
         self.rearm_s = float(rospy.get_param("~rearm_neutral_s", 0.3))
 
-        # 动作组合键唯一触发源：控制桥活着时，丢掉手柄直接送来的 lt+rt+dpu 帧，
-        # 由控制桥检测组合键并统一注入，保证"平台按钮 + 手柄组合键"只触发一次。
-        # 桥没有心跳（>bridge_timeout_s）时自动失效，手柄恢复厂商原生触发。
-        self.suppress_action_combo = bool(
-            rospy.get_param("~suppress_action_combo", True)
-        )
-        self.bridge_status_topic = rospy.get_param(
-            "~bridge_status_topic", "/control_bridge/status"
-        )
-        self.bridge_timeout = float(rospy.get_param("~bridge_timeout_s", 3.0))
-        self.bridge_alive_at = 0.0
-        self.last_combo_log = 0.0
-
         self.in_cmd_teleop = rospy.get_param("~inputs/cmd_vel_teleop", "/cmd_vel_teleop")
         self.in_joy_teleop = rospy.get_param("~inputs/joy_msg_teleop", "/joy_msg_teleop")
         self.in_cmd_web = rospy.get_param("~inputs/cmd_vel_web", "/cmd_vel_web")
@@ -131,10 +118,6 @@ class CmdVelMux(object):
         rospy.Subscriber(self.in_joy_teleop, Joy, self._on_teleop_joy, queue_size=10)
         rospy.Subscriber(self.in_cmd_web, Twist, self._on_web_cmd, queue_size=10)
         rospy.Subscriber(self.in_joy_web, Joy, self._on_web_joy, queue_size=10)
-        if self.suppress_action_combo:
-            rospy.Subscriber(
-                self.bridge_status_topic, String, self._on_bridge_status, queue_size=1
-            )
 
         self.timer = rospy.Timer(rospy.Duration(0.05), self._tick)
         rospy.on_shutdown(self._shutdown)
@@ -165,17 +148,6 @@ class CmdVelMux(object):
         self._publish_cmd(message)
 
     # -------------------------------------------------------------- inputs
-    def _on_bridge_status(self, _message):
-        """控制桥心跳（/control_bridge/status，2s 一次）。"""
-        self.bridge_alive_at = time.monotonic()
-
-    def _bridge_alive(self, now=None):
-        if not self.suppress_action_combo:
-            return False
-        if now is None:
-            now = time.monotonic()
-        return (now - self.bridge_alive_at) <= self.bridge_timeout
-
     def _on_web_cmd(self, message):
         self._on_web()
         if self.conflict:
@@ -226,18 +198,6 @@ class CmdVelMux(object):
 
     def _on_teleop_joy(self, message):
         now = time.monotonic()
-        if self._bridge_alive(now) and proto.is_dance_combo(message):
-            # 该组合键由控制桥统一触发（桥内 detect -> run_action -> /joy_msg_web），
-            # 这里丢弃原帧，避免厂商同时收到两份而执行两次。
-            with self.lock:
-                self.last_teleop = now
-            if now - self.last_combo_log > 2.0:
-                self.last_combo_log = now
-                rospy.loginfo(
-                    "cmd_vel_mux: suppressed teleop lt+rt+dpu "
-                    "(owned by control_bridge)"
-                )
-            return
         with self.lock:
             self.last_teleop = now
             if self.mode_web:
