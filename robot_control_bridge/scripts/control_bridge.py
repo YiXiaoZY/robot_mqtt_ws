@@ -111,6 +111,12 @@ class ControlBridge(object):
         }
         self.boost_z = float(rospy.get_param("~speeds/boost_z", 1.0))
 
+        # ---- 群控（2026-12-04）：group- 会话只允许原地转向 ----
+        self.group_turn_only = bool(rospy.get_param("~group/turn_only", True))
+        self.group_session_log_s = float(
+            rospy.get_param("~group/session_log_s", 5.0)
+        )
+
         self.move_ttl = float(rospy.get_param("~timeouts/move_ttl_ms", 800)) / 1000.0
         self.state_ttl = (
             float(rospy.get_param("~timeouts/state_ttl_ms", 30000)) / 1000.0
@@ -183,6 +189,7 @@ class ControlBridge(object):
         self.log_action = RateLimitedLog(1.0)
         self.log_move = RateLimitedLog(1.0)
         self.log_clock = RateLimitedLog(5.0)
+        self.log_group = RateLimitedLog(self.group_session_log_s)
         self.reject_count = 0
 
         self.lock = threading.RLock()
@@ -203,6 +210,12 @@ class ControlBridge(object):
         self.abort_state = False
         self.stop_serial = 0
         self.session_end_at = 0.0
+
+        # 群控：最近一次 stop 的平台时刻（issued_at），用于丢弃 stop 之后才
+        # 到达、但签发时间早于 stop 的旧 move（docs/2026-12-04.md §2.3）。
+        self.last_stop_issued_at = None
+        self.last_stop_at = 0.0
+        self.motion_state = "idle"
 
         # 动作执行器：独立线程 + 非阻塞锁，保证 MQTT/ROS 回调不被动作阻塞
         self.action_lock = threading.Lock()
@@ -315,8 +328,28 @@ class ControlBridge(object):
     def _on_disconnect(self, client, userdata, rc):
         self.mqtt_connected = False
         if rc != 0:
-            rospy.logwarn("control bridge: MQTT disconnected rc=%s, will retry", rc)
+            rospy.logwarn(
+                "control bridge: [%s] MQTT disconnected rc=%s, will retry; "
+                "zero velocity now",
+                self.device_number,
+                rc,
+            )
+        # 断连立即零速，不等重连、不等下一条消息（docs/2026-12-04.md §2.5）
+        self._force_halt()
         self._publish_status(force=True)
+
+    def _force_halt(self, hold=None):
+        """立即输出零速并保持一小段；用于 MQTT 断连等异常路径。"""
+        hold = self.stop_hold if hold is None else hold
+        now = time.monotonic()
+        with self.lock:
+            self.active = True
+            self.last_activity = now
+            self.twist = (0.0, 0.0, 0.0)
+            self.cmd_deadline = 0.0
+            self.halt_until = now + hold
+            self.session_end_at = now + hold + 0.6
+            self.motion_state = "idle"
 
     def _on_message(self, client, userdata, message):
         if message.topic != self.control_topic:
@@ -334,12 +367,16 @@ class ControlBridge(object):
             self.reject_count += 1
             if exc.code == "bad_signature":
                 self.log_reject.warn(
-                    "control bridge: dropped message (bad signature), total=%d",
+                    "control bridge: [%s] dropped message (bad signature), total=%d",
+                    self.device_number,
                     self.reject_count,
                 )
             else:
                 self.log_reject.warn(
-                    "control bridge: dropped message (%s: %s)", exc.code, exc.message
+                    "control bridge: [%s] dropped message (%s: %s)",
+                    self.device_number,
+                    exc.code,
+                    exc.message,
                 )
             return
 
@@ -352,13 +389,17 @@ class ControlBridge(object):
             if exc.code == "bad_action_id":
                 # 未知动作必须单独告警（安全相关），不与其他坏报文共用限频窗口
                 self.log_action.warn(
-                    "control bridge: unknown action_id rejected (%s), total=%d",
+                    "control bridge: [%s] unknown action_id rejected (%s), total=%d",
+                    self.device_number,
                     exc.message,
                     self.reject_count,
                 )
             else:
                 self.log_reject.warn(
-                    "control bridge: invalid command (%s: %s)", exc.code, exc.message
+                    "control bridge: [%s] invalid command (%s: %s)",
+                    self.device_number,
+                    exc.code,
+                    exc.message,
                 )
             return
 
@@ -390,10 +431,17 @@ class ControlBridge(object):
             if command["session_id"] != self.session_id:
                 self.session_id = command["session_id"]
                 self.last_seq = -1
-                rospy.loginfo(
-                    "control bridge: new session %s",
-                    proto.mask_session(command["session_id"]),
-                )
+                if proto.is_group_session(command["session_id"]):
+                    # 群控每 300ms 刷新就是一个新会话，日志必须限频
+                    self.log_group.info(
+                        "control bridge: new GROUP session %s",
+                        proto.mask_session(command["session_id"]),
+                    )
+                else:
+                    rospy.loginfo(
+                        "control bridge: new session %s",
+                        proto.mask_session(command["session_id"]),
+                    )
             if command["sequence"] <= self.last_seq:
                 return False
             self.last_seq = command["sequence"]
@@ -412,6 +460,10 @@ class ControlBridge(object):
             self.halt_until = now + self.stop_hold
             self.abort_state = True
             self.session_end_at = now + self.stop_hold + 0.6
+            # stop 无条件优先：记录签发时刻，后续早于它的旧 move 一律丢弃
+            self.last_stop_at = now
+            self.last_stop_issued_at = command["issued_at"]
+            self.motion_state = "stopping"
         dropped = 0
         while True:
             try:
@@ -422,7 +474,8 @@ class ControlBridge(object):
         if dropped:
             rospy.logwarn("control bridge: STOP dropped %d pending state cmd(s)", dropped)
         rospy.logwarn(
-            "control bridge: STOP session=%s seq=%s",
+            "control bridge: [%s] STOP session=%s seq=%s (priority, TTL/seq ignored)",
+            self.device_number,
             proto.mask_session(command["session_id"]),
             command["sequence"],
         )
@@ -437,7 +490,8 @@ class ControlBridge(object):
         )
         if remaining <= 0.0:
             self.log_reject.warn(
-                "control bridge: expired action %s seq=%s (expires_at=%s) dropped",
+                "control bridge: [%s] expired action %s seq=%s (expires_at=%s) dropped",
+                self.device_number,
                 action_id,
                 command["sequence"],
                 command["expires_at"].isoformat(),
@@ -445,7 +499,8 @@ class ControlBridge(object):
             return
         if not self._accept_session(command):
             self.log_reject.warn(
-                "control bridge: stale action %s seq=%s (last=%s) dropped",
+                "control bridge: [%s] stale action %s seq=%s (last=%s) dropped",
+                self.device_number,
                 action_id,
                 command["sequence"],
                 self.last_seq,
@@ -722,34 +777,68 @@ class ControlBridge(object):
         if self.action_busy:
             # 需求 6.5：动作进行中收到的 move 一律忽略并记录（不中断动作、不排队）
             self.log_move.warn(
-                "control bridge: move seq=%s ignored while action %s is running",
+                "control bridge: [%s] move seq=%s ignored while action %s is running",
+                self.device_number,
                 command["sequence"],
                 (self.action_info or {}).get("action_id", "?"),
             )
             return
         if not self._accept_session(command):
             self.log_move.warn(
-                "control bridge: stale move seq=%s (last=%s) dropped",
+                "control bridge: [%s] stale move seq=%s (last=%s) dropped",
+                self.device_number,
                 command["sequence"],
                 self.last_seq,
             )
             return
 
-        remaining = proto.remaining_ttl(command["expires_at"], self.move_ttl)
-        if remaining <= 0.0:
+        direction = command["direction"]
+        group = proto.is_group_session(command["session_id"])
+        reason, remaining = proto.evaluate_move(
+            command,
+            self.move_ttl,
+            self.last_stop_issued_at,
+            self.group_turn_only,
+        )
+        if reason == "group_direction":
+            # 群控只允许原地转向；forward/backward/left/right 一律不转发给 ROS
             self.log_reject.warn(
-                "control bridge: expired move seq=%s dropped", command["sequence"]
+                "control bridge: [%s] group move direction=%r rejected "
+                "(turn_left/turn_right only)",
+                self.device_number,
+                direction,
+            )
+            return
+        if reason == "expired":
+            self.log_reject.warn(
+                "control bridge: [%s] expired move seq=%s (expires_at=%s) dropped",
+                self.device_number,
+                command["sequence"],
+                command["expires_at"].isoformat(),
+            )
+            return
+        if reason == "after_stop":
+            # 松开后到达的旧 move：签发时间不晚于最近一次 stop，必须丢弃
+            self.log_reject.warn(
+                "control bridge: [%s] late move seq=%s issued_at=%s <= stop %s dropped",
+                self.device_number,
+                command["sequence"],
+                command["issued_at"].isoformat(),
+                self.last_stop_issued_at.isoformat(),
             )
             return
 
         state = self._current_state()
         if state != "running":
             self.log_reject.warn(
-                "control bridge: move ignored, robot state=%r (need running)", state
+                "control bridge: [%s] %s ignored, robot state=%r (need running)",
+                self.device_number,
+                direction,
+                state,
             )
             return
 
-        x, y, wz = proto.direction_to_twist(command["direction"], self.speeds)
+        x, y, wz = proto.direction_to_twist(direction, self.speeds)
         now = time.monotonic()
         with self.lock:
             self.twist = (x, y, wz)
@@ -757,14 +846,23 @@ class ControlBridge(object):
             self.session_end_at = 0.0
             self.active = True
             self.last_activity = now
+            if direction == "turn_left":
+                self.motion_state = "turning_left"
+            elif direction == "turn_right":
+                self.motion_state = "turning_right"
+            else:
+                self.motion_state = "moving"
         self.log_move.info(
-            "control bridge: move %s seq=%s vx=%.2f vy=%.2f wz=%.2f ttl=%.2fs",
-            command["direction"],
+            "control bridge: [%s] move %s seq=%s vx=%.2f vy=%.2f wz=%.2f "
+            "ttl=%.2fs group=%s",
+            self.device_number,
+            direction,
             command["sequence"],
             x,
             y,
             wz,
             remaining,
+            group,
         )
 
     # ----------------------------------------------------------------- state
@@ -987,11 +1085,28 @@ class ControlBridge(object):
             with self.lock:
                 if self.active and now - self.last_activity > self.session_idle:
                     self.active = False
+                    self.motion_state = "idle"
                     rospy.loginfo("control bridge: session idle, back to teleop")
                 if self.active and self.session_end_at and now >= self.session_end_at:
                     self.active = False
                     self.session_end_at = 0.0
+                    self.motion_state = "idle"
                     rospy.loginfo("control bridge: session ended after STOP, back to teleop")
+                # 800ms 看门狗：独立于 MQTT 回调，超时后持续输出零速
+                if (
+                    self.active
+                    and self.cmd_deadline > 0.0
+                    and now >= self.cmd_deadline
+                ):
+                    if self.motion_state not in ("idle", "stopping"):
+                        rospy.loginfo(
+                            "control bridge: [%s] motion deadline expired (%.0fms) "
+                            "-> zero velocity",
+                            self.device_number,
+                            self.move_ttl * 1000.0,
+                        )
+                    self.cmd_deadline = 0.0
+                    self.motion_state = "idle"
                 active = self.active
                 halt_until = self.halt_until
                 deadline = self.cmd_deadline
@@ -1024,6 +1139,8 @@ class ControlBridge(object):
             "mqtt": bool(self.mqtt_connected),
             "session": proto.mask_session(self.session_id),
             "seq": self.last_seq,
+            "group": proto.is_group_session(self.session_id),
+            "motion": self.motion_state,
             "busy": bool(self.state_busy),
             "dry_run": bool(self.dry_run),
             "rejects": self.reject_count,
@@ -1138,6 +1255,7 @@ class ControlBridge(object):
         self.stop_event.set()
         with self.lock:
             self.active = False
+            self.motion_state = "idle"
             self.action_serial += 1  # 让动作线程尽快退出
         if not self.dry_run:
             message = Twist()

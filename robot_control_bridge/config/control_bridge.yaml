@@ -32,6 +32,14 @@ speeds:
   turn: 1.20
   boost_z: 1.0
 
+# ---- 群控（2026-12-04 左转/右转施工）----
+# 群控会话的 session_id 以 "group-" 开头，每次按住刷新都是新会话、不建立租约；
+# 机器人侧只接受原地转向 turn_left/turn_right，其余方向一律丢弃。
+group:
+  turn_only: true
+  # 群控每 300ms 刷新一次会话，new session 日志在此窗口内合并
+  session_log_s: 5.0
+
 timeouts:
   move_ttl_ms: 800
   state_ttl_ms: 30000

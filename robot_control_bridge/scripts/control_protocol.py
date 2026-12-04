@@ -40,6 +40,22 @@ DIRECTIONS = (
     "turn_right",
 )
 
+# ---- 群控（2026-12-04 左转/右转施工）----
+# 平台群控每次按住刷新都会新建会话，session_id 形如 "group-<随机串>"，
+# sequence 每批从 1 开始；群控不建立租约，运动只由短 TTL 的 move 维持。
+GROUP_SESSION_PREFIX = "group-"
+GROUP_DIRECTIONS = ("turn_left", "turn_right")
+
+
+def is_group_session(session_id):
+    """session_id 是否属于群控批次（"group-" 前缀）。"""
+    return str(session_id or "").startswith(GROUP_SESSION_PREFIX)
+
+
+def is_group_direction(direction):
+    return direction in GROUP_DIRECTIONS
+
+
 STATES = ("stand", "unlock", "lock", "crouch")
 
 SPEED_DEFAULT = "default"
@@ -306,6 +322,36 @@ def remaining_ttl(expires_at, ttl_seconds, now=None):
         now = datetime.datetime.now(datetime.timezone.utc)
     remaining = (expires_at - now).total_seconds()
     return min(float(ttl_seconds), remaining)
+
+
+def evaluate_move(command, move_ttl, last_stop_issued_at=None,
+                  turn_only_group=True, now=None):
+    """move 指令放行判定（纯函数，桥与单测共用）。
+
+    判定顺序取 docs/2026-12-04.md §2.3：
+      1. 群控会话（group-）只允许原地转向；单机接管（web- 会话）不受限；
+      2. expires_at 已过期 -> 丢弃；
+      3. issued_at 不晚于最近一次 stop -> 丢弃，防止松开后又被旧报文带起来。
+
+    返回 (reason, remaining)：
+      reason is None 表示放行，remaining 为看门狗剩余秒数；
+      否则 reason ∈ {"group_direction", "expired", "after_stop"}。
+    """
+    if (
+        turn_only_group
+        and is_group_session(command["session_id"])
+        and not is_group_direction(command["direction"])
+    ):
+        return "group_direction", 0.0
+    remaining = remaining_ttl(command["expires_at"], move_ttl, now=now)
+    if remaining <= 0.0:
+        return "expired", 0.0
+    if (
+        last_stop_issued_at is not None
+        and command["issued_at"] <= last_stop_issued_at
+    ):
+        return "after_stop", 0.0
+    return None, remaining
 
 
 def direction_to_twist(direction, speeds, boost_z=1.0):
