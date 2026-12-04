@@ -1,0 +1,22 @@
+<?xml version="1.0"?>
+<package format="2">
+  <name>robot_control_bridge</name>
+  <version>0.1.0</version>
+  <description>
+    WonderMeet control channel bridge (wondermeet.control.v1) for hightorque
+    Mini Hi/Pi. Subscribes MQTT control topic, verifies HMAC envelope, and
+    drives /cmd_vel (move/stop) plus /joy_msg pulses (state actions) through
+    the cmd_vel_mux single-writer arbiter.
+  </description>
+  <maintainer email="dev@hightorque.local">hightorque</maintainer>
+  <license>Proprietary</license>
+
+  <buildtool_depend>catkin</buildtool_depend>
+
+  <exec_depend>rospy</exec_depend>
+  <exec_depend>std_msgs</exec_depend>
+  <exec_depend>geometry_msgs</exec_depend>
+  <exec_depend>sim2real_msg</exec_depend>
+  <!-- python3-paho-mqtt 提供 paho.mqtt.client -->
+  <exec_depend>python3-paho-mqtt</exec_depend>
+</package>

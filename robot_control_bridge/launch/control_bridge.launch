@@ -1,0 +1,12 @@
+<launch>
+  <!-- 控制桥：MQTT control -> /cmd_vel_web + /joy_msg_web -->
+  <!-- 第一阶段 dry_run=true：只验签/校验/日志，不发任何运动消息 -->
+  <arg name="dry_run" default="true" />
+  <arg name="config" default="$(find robot_control_bridge)/config/control_bridge.yaml" />
+
+  <node pkg="robot_control_bridge" type="control_bridge.py" name="control_bridge"
+        output="screen" respawn="false">
+    <rosparam file="$(arg config)" command="load" />
+    <param name="dry_run" value="$(arg dry_run)" />
+  </node>
+</launch>

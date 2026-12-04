@@ -1,0 +1,14 @@
+<?xml version="1.0"?>
+<!--
+  遥测桥（只读上行）。
+  平台靠它判断设备是否 online，接管前必须已经在发。
+  节点自带 respawn="true"，这里不重复设置。
+-->
+<launch>
+  <arg name="config"
+       default="$(find robot_mqtt_bridge)/config/hightorque.yaml"/>
+
+  <include file="$(find robot_mqtt_bridge)/launch/fsm_mqtt.launch">
+    <arg name="config" value="$(arg config)"/>
+  </include>
+</launch>

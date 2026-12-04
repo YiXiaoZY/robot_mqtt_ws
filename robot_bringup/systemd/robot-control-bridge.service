@@ -1,0 +1,30 @@
+[Unit]
+Description=WonderMeet robot control stack (cmd_vel_mux + control_bridge)
+After=network-online.target
+Wants=network-online.target
+# 遥测 unit 在开机时负责把 rosmaster 拉起来；这里只等它、不自己抢 11311
+After=robot-telemetry.service
+Wants=robot-telemetry.service
+StartLimitIntervalSec=300
+StartLimitBurst=3
+
+[Service]
+Type=simple
+WorkingDirectory=/home/hightorque/robot_mqtt_ws
+# 首次部署把 dry_run 改成 true，验证报文与状态门控后再改回 false
+# ExecStartPre：等 rosmaster 就绪（最多 180s）。开机时若与遥测 unit 抢 11311，
+# roslaunch 会 exit 1（Unable to start XML-RPC server, port 11311 is already in use）。
+ExecStartPre=/bin/bash -lc 'source /opt/ros/noetic/setup.bash; for i in $(seq 1 90); do rosnode list >/dev/null 2>&1 && exit 0; sleep 2; done; echo "robot-control-bridge: no ROS master after 180s" >&2; exit 1'
+# --wait：只加入已存在的 master，绝不自己再起一个
+ExecStart=/bin/bash -lc 'source /opt/ros/noetic/setup.bash; source /home/hightorque/sim2real/install/setup.bash; source /home/hightorque/robot_mqtt_ws/devel/setup.bash; export PYTHONPATH=/home/hightorque/sim2real/install/lib/python3/dist-packages:$PYTHONPATH; exec roslaunch --wait robot_bringup control.launch output_enabled:=true dry_run:=false'
+
+# 崩溃不无限拉起：最多 3 次/5 分钟，之后停下等人看现场（姿态/周围环境）。
+# 重启本身不会让机器人动：桥起来是零速、无会话，平台需重新接管才会下发指令。
+Restart=on-failure
+RestartSec=20
+
+StandardOutput=append:/home/hightorque/logs/robot-control.log
+StandardError=append:/home/hightorque/logs/robot-control.log
+
+[Install]
+WantedBy=default.target

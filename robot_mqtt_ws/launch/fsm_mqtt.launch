@@ -1,0 +1,13 @@
+<launch>
+  <arg name="config"
+       default="$(find robot_mqtt_bridge)/config/hightorque.yaml"/>
+
+  <rosparam command="load" file="$(arg config)"/>
+
+  <node pkg="robot_mqtt_bridge"
+        type="robot_mqtt_bridge.py"
+        name="fsm_mqtt_bridge"
+        output="screen"
+        respawn="true"
+        respawn_delay="5"/>
+</launch>

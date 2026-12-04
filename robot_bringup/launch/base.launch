@@ -1,0 +1,14 @@
+<?xml version="1.0"?>
+<!--
+  步态底座：sim2real_master 的机器专属 launch。
+  会带起 roscore、joy_node、joy_teleop、humanoid_driver、
+  robot_emergency_stop、yesense_imu、lr_controller、power、oled 等。
+
+  换机型时只改 robot_launch 参数即可：
+    pi_plus_rknn.launch   # Mini Hi_Plus（当前机型）
+-->
+<launch>
+  <arg name="robot_launch" default="pi_plus_rknn.launch"/>
+
+  <include file="$(find sim2real_master)/launch/$(arg robot_launch)"/>
+</launch>

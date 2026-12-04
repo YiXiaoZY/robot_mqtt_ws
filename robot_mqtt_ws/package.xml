@@ -1,0 +1,20 @@
+<?xml version="1.0"?>
+<package format="2">
+  <name>robot_mqtt_bridge</name>
+  <version>0.1.0</version>
+  <description>Publish HighTorque Mini Hi ROS1 telemetry to MQTT.</description>
+
+  <maintainer email="robot@example.com">robot_mqtt_bridge</maintainer>
+  <license>MIT</license>
+
+  <buildtool_depend>catkin</buildtool_depend>
+
+  <depend>rospy</depend>
+  <depend>std_msgs</depend>
+  <depend>sensor_msgs</depend>
+  <depend>diagnostic_msgs</depend>
+
+  <exec_depend>python3-paho-mqtt</exec_depend>
+
+  <export/>
+</package>

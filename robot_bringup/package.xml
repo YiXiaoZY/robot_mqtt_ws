@@ -1,0 +1,20 @@
+<?xml version="1.0"?>
+<package format="2">
+  <name>robot_bringup</name>
+  <version>1.0.0</version>
+  <description>
+    WonderMeet 机器人总启动包（Mini Hi / Mini Pi, ROS1 Noetic）。
+    一条命令按顺序拉起：步态底座 → 遥测桥 → 仲裁器 → 控制桥。
+  </description>
+
+  <maintainer email="dev@hightorque.com">hightorque</maintainer>
+  <license>Proprietary</license>
+
+  <buildtool_depend>catkin</buildtool_depend>
+
+  <!-- 运行期依赖：四个子 launch 所在的包 -->
+  <exec_depend>roslaunch</exec_depend>
+  <exec_depend>sim2real_master</exec_depend>
+  <exec_depend>robot_mqtt_bridge</exec_depend>
+  <exec_depend>robot_control_bridge</exec_depend>
+</package>

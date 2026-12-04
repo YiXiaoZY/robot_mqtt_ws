@@ -1,0 +1,58 @@
+<?xml version="1.0"?>
+<!--
+  控制链路：仲裁器 + 控制桥。
+  这里有意重复定义节点（而不是 include robot_control_bridge 的 launch），
+  目的是能用 launch-prefix 做"等底座就绪"，保证 joy_teleop 已把输出
+  切到 /cmd_vel_teleop 之后再让 mux/bridge 起来。
+
+  顺序：
+    1) cmd_vel_mux     先占住 /cmd_vel、/joy_msg 的唯一写入者
+    2) control_bridge  再让 MQTT 指令有下游可写
+
+  两个节点都不设 respawn：控制类节点崩溃后应由人确认现场再拉起，
+  自动重启可能让平台误以为链路已恢复。
+-->
+<launch>
+  <arg name="output_enabled" default="true"/>
+  <arg name="dry_run" default="false"/>
+
+  <!-- 等底座的最长秒数；底座没在跑时超时后仍会启动（只打印告警） -->
+  <arg name="base_wait_s" default="60"/>
+  <!-- 底座就绪之后、节点启动之前再等几秒 -->
+  <arg name="mux_delay" default="0.0"/>
+  <arg name="bridge_delay" default="1.0"/>
+
+  <!-- ============================ 仲裁器 ============================ -->
+  <node pkg="robot_control_bridge" type="cmd_vel_mux.py" name="cmd_vel_mux"
+        output="screen" respawn="false"
+        launch-prefix="$(find robot_bringup)/scripts/wait_for_base.sh $(arg base_wait_s) $(arg mux_delay)">
+    <param name="output_enabled" value="$(arg output_enabled)"/>
+    <param name="web_hold_s" value="0.5"/>
+    <param name="input_timeout_s" value="0.5"/>
+    <param name="rearm_neutral_s" value="0.3"/>
+
+    <!-- 动作组合键唯一触发源：桥活着时丢弃手柄直送的 lt+rt+dpu 帧 -->
+    <param name="suppress_action_combo" value="true"/>
+    <param name="bridge_status_topic" value="/control_bridge/status"/>
+    <param name="bridge_timeout_s" value="3.0"/>
+
+    <param name="inputs/cmd_vel_teleop" value="/cmd_vel_teleop"/>
+    <param name="inputs/joy_msg_teleop" value="/joy_msg_teleop"/>
+    <param name="inputs/cmd_vel_web" value="/cmd_vel_web"/>
+    <param name="inputs/joy_msg_web" value="/joy_msg_web"/>
+
+    <param name="outputs/cmd_vel" value="/cmd_vel"/>
+    <param name="outputs/joy_msg" value="/joy_msg"/>
+    <param name="outputs/cmd_vel_dry" value="/cmd_vel_mux_dryrun"/>
+    <param name="outputs/joy_msg_dry" value="/joy_msg_mux_dryrun"/>
+  </node>
+
+  <!-- ============================ 控制桥 ============================ -->
+  <node pkg="robot_control_bridge" type="control_bridge.py" name="control_bridge"
+        output="screen" respawn="false"
+        launch-prefix="$(find robot_bringup)/scripts/wait_for_base.sh $(arg base_wait_s) $(arg bridge_delay)">
+    <rosparam file="$(find robot_control_bridge)/config/control_bridge.yaml"
+              command="load"/>
+    <param name="dry_run" value="$(arg dry_run)"/>
+  </node>
+</launch>

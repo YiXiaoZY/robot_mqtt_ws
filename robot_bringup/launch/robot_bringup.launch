@@ -1,0 +1,47 @@
+<?xml version="1.0"?>
+<!--
+  ============================================================================
+  WonderMeet 机器人总启动入口
+  ============================================================================
+  默认行为（不带任何参数）：
+      底座由系统自动启动，不需要这里管
+      → 只补「遥测桥 + 仲裁器 + 控制桥」
+
+    roslaunch robot_bringup robot_bringup.launch
+
+  启动时序由 control.launch 的 wait_for_base.sh 保证：
+      等 /sim2real_master_node 上线、/cmd_vel_teleop 有 /joy_teleop 发布者
+      → 起 cmd_vel_mux → 1s 后起 control_bridge
+
+  其它常用：
+    # 手动把底座也拉起来（一般是系统没自动起时才用）
+    roslaunch robot_bringup robot_bringup.launch base:=true
+
+    # 只补控制、不起遥测（临时调试用）
+    roslaunch robot_bringup robot_bringup.launch telemetry:=false
+
+    # 干跑：只验签不动作
+    roslaunch robot_bringup robot_bringup.launch dry_run:=true
+
+    # 只想用手柄，不接管
+    roslaunch robot_bringup robot_bringup.launch telemetry:=false control:=false
+
+  停止：Ctrl-C（按启动逆序关闭）；只停控制三件套用 tools/stop_all.sh
+  ============================================================================
+-->
+<launch>
+  <arg name="base"           default="false" doc="底座默认由系统自启；true=由本 launch 拉起 sim2real_master"/>
+  <arg name="telemetry"      default="true"  doc="是否启动遥测桥（平台在线判断依赖它）"/>
+  <arg name="control"        default="true"  doc="是否启动仲裁器 + 控制桥"/>
+  <arg name="dry_run"        default="false" doc="true=只验签不动作（首次部署建议先 true）"/>
+  <arg name="output_enabled" default="true"  doc="mux 是否真正写 /cmd_vel、/joy_msg"/>
+
+  <include if="$(arg base)"      file="$(find robot_bringup)/launch/base.launch"/>
+
+  <include if="$(arg telemetry)" file="$(find robot_bringup)/launch/telemetry.launch"/>
+
+  <include if="$(arg control)"   file="$(find robot_bringup)/launch/control.launch">
+    <arg name="output_enabled" value="$(arg output_enabled)"/>
+    <arg name="dry_run"        value="$(arg dry_run)"/>
+  </include>
+</launch>
