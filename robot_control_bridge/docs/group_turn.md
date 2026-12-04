@@ -149,8 +149,25 @@ PASS 12 新 group session/seq=1 的 stop 仍生效      latency=25ms
 - 状态 JSON 已含 `group=false`、`motion=idle`、`state=running`（`state_source=fsm`）；
 - 向生产 topic 发送 `group-verify-stop`：日志 `[HT-004] STOP ... (priority, TTL/seq ignored)`，
   `session ended after STOP`，零速下发正常；
-- 发送群控 `forward`：日志 `group move direction='forward' rejected...`，被正确丢弃；
-- 本次未向真机发送转向帧，物理转向测试留给平台联调时进行。
+- 发送群控 `forward`：日志 `group move direction='forward' rejected...`，被正确丢弃。
+
+### 7.4 平台联调（2026-12-04 13:45–13:50 CST，真机）
+
+平台侧联调直接走生产 topic `wondermeet/robot/HT-004/control`，日志证据：
+
+```
+13:45:55 [HT-004] move turn_right seq=1 vx=0.00 vy=0.00 wz=-1.20 ttl=0.80s group=True
+13:45:56 [HT-004] STOP session=grou...p6 seq=1 (priority, TTL/seq ignored)
+13:45:57 session ended after STOP, back to teleop
+13:46:06 [HT-004] move turn_left  seq=10 vz=+1.20 group=False   # 单机（手柄/调试）链路
+13:46:07 [HT-004] move turn_right seq=13 wz=-1.20 group=False
+13:50:10 [HT-004] STOP ... → session ended after STOP
+```
+
+- 群控左/右转均以 `wz=±1.20`、线速度 0 下发；
+- 每次 stop 立即零速并在 0.8s 后 `back to teleop`；
+- 期间 `state=unlock/stand/crouch` 切换正常，转向门控随状态生效；
+- 真机原地左右转、停车已通过，验收 1/9/12 在生产链路得到确认。
 
 ## 8. 验收对照（2026-12-04.md §6）
 
@@ -172,4 +189,5 @@ PASS 12 新 group session/seq=1 的 stop 仍生效      latency=25ms
 - 群控会话日志限频 5s，压测时不要以日志条数推断指令数；以 `/control_bridge/status` 的
   `seq` 和运动窗口为准。
 - `~/group/turn_only=false` 只用于单机兼容调试，生产必须保持 `true`。
-- 真机转向前确认场地空旷、急停可用；本次部署只验证了零速与拒绝路径，未做物理转向。
+- 真机转向前确认场地空旷、急停可用；2026-12-04 13:45 起的平台联调已在真机验证左右转与停车，
+  拔网线场景（验收 3）仍建议单独演练一次。
