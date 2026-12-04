@@ -100,6 +100,27 @@ roslaunch robot_bringup robot_bringup.launch base:=false dry_run:=false output_e
 5. 发 `crouch` → 蹲下；发 `stand` → 站起；`lock` → 回站立态（锁定行走）。
 6. 平台看遥测：电压/电流/电量/温度每秒刷新，设备号与 model 为 `Mini Pi`。
 
+### 怎么确认动作真的做了（Mini Pi 没有状态回执）
+
+`/fsm_state` 在这台机器上几乎恒为 5（`EXEC_DEFAULT`），**不能**用它判断站立/蹲下是否生效。
+可靠的办法是看小腿和髋关节的实际角度（`pos`，单位 rad）：
+
+```bash
+for j in L_calf R_calf L_hip_pitch; do
+  printf "%-12s %s\n" "$j" "$(rostopic echo -n1 /livelybot_real_real/${j}_controller/state | head -1)"
+done
+```
+
+实测参考值（Mini Pi 站立姿态）：
+
+| 关节 | 站立 | 蹲下 |
+| --- | --- | --- |
+| `L_calf` | -0.658 | -2.206 |
+| `R_calf` | 0.665 | 2.202 |
+| `L_hip_pitch` | -0.254 | -1.774 |
+
+发 `crouch` 后小腿角度绝对值明显变大、发 `stand` 后回到表里“站立”列，就说明脉冲真的被底座消化了。
+
 ## 阶段 5：开机自启（可选，headless）
 
 只有“机器人开机就要能被平台控制”时才需要：
