@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
 """短距离方向测试：解锁进入 walking，然后逐个方向发一小段速度。
 
+Mini Pi 版：没有 /sim2real_state_info，运行态只能看 /fsm_state。
+  fsm 5/6/7 = TRAJ_SINGLE / TRAJ_MULTI / TRAJ_SERIES，即行走策略在跑（协议里映射为 running）。
+
 安全约束：
-- 只在机器人状态为 running 时发速度；否则立即停止并退出。
+- 只在 fsm ∈ {5,6,7} 时发速度；否则立即停止并退出。
 - 每个方向默认 0.6 秒，之后回零。
-- 所有输出都经过 cmd_vel_mux（web 输入），不直接写 /cmd_vel。
+- 所有输出都经过 cmd_vel_mux（/cmd_vel_web、/joy_msg_web），不直接写 /cmd_vel。
 
 用法：
     python3 tools/direction_test.py --duration 0.6
@@ -18,31 +21,36 @@ import time
 
 import rospy
 from geometry_msgs.msg import Twist
-from sim2real_msg.msg import Joy, StateInfo
+from sim2real_msg.msg import Joy
+from std_msgs.msg import Int32
+
+# protocol.FSM_EXECUTING_STATES 的键：5/6/7 都算“在动”
+EXECUTING = (5, 6, 7)
 
 
 class DirectionTest(object):
     def __init__(self):
         self.lock = threading.Lock()
-        self.state = None
-        self.state_pub = rospy.Subscriber(
-            "/sim2real_state_info", StateInfo, self._on_state, queue_size=1
-        )
+        self.fsm = None
+        self.fsm_pub = rospy.Subscriber("/fsm_state", Int32, self._on_fsm, queue_size=1)
         self.cmd_pub = rospy.Publisher("/cmd_vel_web", Twist, queue_size=10)
         self.joy_pub = rospy.Publisher("/joy_msg_web", Joy, queue_size=10)
 
-    def _on_state(self, message):
+    def _on_fsm(self, message):
         with self.lock:
-            self.state = message.state
+            self.fsm = message.data
 
     def current(self):
         with self.lock:
-            return self.state
+            return self.fsm
 
-    def wait_state(self, wanted, timeout):
+    def running(self):
+        return self.current() in EXECUTING
+
+    def wait_running(self, timeout):
         deadline = time.time() + timeout
         while time.time() < deadline and not rospy.is_shutdown():
-            if self.current() in wanted:
+            if self.running():
                 return True
             time.sleep(0.05)
         return False
@@ -58,10 +66,10 @@ class DirectionTest(object):
         # LT+RT+LB，两条：静态标志导致的"隔一条翻转"决定必须发两条
         for _ in range(2):
             self.joy_pulse(lt=-1.0, rt=-1.0, lb=1.0)
-        if self.wait_state({"running"}, 3.0):
-            print("unlock ok, state=running", flush=True)
+        if self.wait_running(3.0):
+            print("unlock ok, fsm=%r" % (self.current(),), flush=True)
             return True
-        print("unlock failed, state=%r" % (self.current(),), flush=True)
+        print("unlock failed, fsm=%r" % (self.current(),), flush=True)
         return False
 
     def twist(self, x, y, wz):
@@ -73,8 +81,8 @@ class DirectionTest(object):
         return message
 
     def run_direction(self, name, x, y, wz, duration):
-        if self.current() != "running":
-            print("%-10s SKIP: state=%r (need running)" % (name, self.current()), flush=True)
+        if not self.running():
+            print("%-10s SKIP: fsm=%r (need 5/6/7)" % (name, self.current()), flush=True)
             return False
         message = self.twist(x, y, wz)
         zero = self.twist(0.0, 0.0, 0.0)
@@ -86,7 +94,7 @@ class DirectionTest(object):
             self.cmd_pub.publish(zero)
             time.sleep(0.05)
         print(
-            "%-10s sent x=%.2f y=%.2f wz=%.2f for %.2fs, state=%r"
+            "%-10s sent x=%.2f y=%.2f wz=%.2f for %.2fs, fsm=%r"
             % (name, x, y, wz, duration, self.current()),
             flush=True,
         )
@@ -103,9 +111,9 @@ def main():
     rospy.init_node("direction_test", anonymous=True)
     test = DirectionTest()
     time.sleep(1.0)
-    print("initial state=%r" % (test.current(),), flush=True)
+    print("initial fsm=%r" % (test.current(),), flush=True)
 
-    if not args.skip_unlock and test.current() != "running":
+    if not args.skip_unlock and not test.running():
         if not test.unlock():
             return 1
 
@@ -125,7 +133,7 @@ def main():
     for _ in range(8):
         test.cmd_pub.publish(test.twist(0.0, 0.0, 0.0))
         time.sleep(0.05)
-    print("done, final state=%r" % (test.current(),), flush=True)
+    print("done, final fsm=%r" % (test.current(),), flush=True)
     return 0
 
 

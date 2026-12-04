@@ -4,7 +4,7 @@
 
 用法：
   python3 tools/connectivity_check.py --seconds 20
-  python3 tools/connectivity_check.py --device HT-004 --host 192.168.1.128
+  python3 tools/connectivity_check.py --device HT-001 --host 192.168.1.128
 """
 
 import argparse
@@ -36,8 +36,8 @@ def load_token(path):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--device", default=os.environ.get("WONDERMEET_DEVICE", "HT-004"))
-    parser.add_argument("--model", default=os.environ.get("WONDERMEET_MODEL", "Mini Hi_Plus"))
+    parser.add_argument("--device", default=os.environ.get("WONDERMEET_DEVICE", "HT-001"))
+    parser.add_argument("--model", default=os.environ.get("WONDERMEET_MODEL", "Mini Pi"))
     parser.add_argument("--host", default="192.168.1.128")
     parser.add_argument("--port", type=int, default=1883)
     parser.add_argument("--prefix", default="wondermeet/robot")

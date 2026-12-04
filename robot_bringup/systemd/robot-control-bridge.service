@@ -1,5 +1,5 @@
 [Unit]
-Description=WonderMeet robot control stack (cmd_vel_mux + control_bridge)
+Description=WonderMeet robot control stack (cmd_vel_mux + control_bridge) - Mini Pi
 After=network-online.target
 Wants=network-online.target
 # 遥测 unit 在开机时负责把 rosmaster 拉起来；这里只等它、不自己抢 11311
@@ -8,15 +8,19 @@ Wants=robot-telemetry.service
 StartLimitIntervalSec=300
 StartLimitBurst=3
 
+# Mini Pi 说明：
+#   底座（sim2real_master）由桌面自启 sim2real_install_pi.sh -> joy_control_pi.launch 拉起，
+#   不在 systemd 里管。只有无桌面/headless 场景才需要 enable 本单元，
+#   而且必须先确认 roscore 已在跑（ExecStartPre 会等）。
 [Service]
 Type=simple
 WorkingDirectory=/home/hightorque/robot_mqtt_ws
 # 首次部署把 dry_run 改成 true，验证报文与状态门控后再改回 false
 # ExecStartPre：等 rosmaster 就绪（最多 180s）。开机时若与遥测 unit 抢 11311，
 # roslaunch 会 exit 1（Unable to start XML-RPC server, port 11311 is already in use）。
-ExecStartPre=/bin/bash -lc 'source /opt/ros/noetic/setup.bash; for i in $(seq 1 90); do rosnode list >/dev/null 2>&1 && exit 0; sleep 2; done; echo "robot-control-bridge: no ROS master after 180s" >&2; exit 1'
+ExecStartPre=/bin/bash -lc 'mkdir -p /home/hightorque/logs; source /opt/ros/noetic/setup.bash; for i in $(seq 1 90); do rosnode list >/dev/null 2>&1 && exit 0; sleep 2; done; echo "robot-control-bridge: no ROS master after 180s" >&2; exit 1'
 # --wait：只加入已存在的 master，绝不自己再起一个
-ExecStart=/bin/bash -lc 'source /opt/ros/noetic/setup.bash; source /home/hightorque/sim2real/install/setup.bash; source /home/hightorque/robot_mqtt_ws/devel/setup.bash; export PYTHONPATH=/home/hightorque/sim2real/install/lib/python3/dist-packages:$PYTHONPATH; exec roslaunch --wait robot_bringup control.launch output_enabled:=true dry_run:=false'
+ExecStart=/bin/bash -lc 'source /opt/ros/noetic/setup.bash; source /home/hightorque/install/setup.bash; source /home/hightorque/robot_mqtt_ws/devel/setup.bash; export PYTHONPATH=/home/hightorque/install/lib/python3/dist-packages:$PYTHONPATH; exec roslaunch --wait robot_bringup control.launch output_enabled:=true dry_run:=false'
 
 # 崩溃不无限拉起：最多 3 次/5 分钟，之后停下等人看现场（姿态/周围环境）。
 # 重启本身不会让机器人动：桥起来是零速、无会话，平台需重新接管才会下发指令。

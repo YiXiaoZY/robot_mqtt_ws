@@ -11,5 +11,7 @@ install(DIRECTORY launch docs
 install(PROGRAMS
   scripts/wait_for_base.sh
   tools/bringup_check.sh
+  tools/patch_joy_yaml.sh
+  tools/port_preflight.sh
   tools/stop_all.sh
   DESTINATION ${CATKIN_PACKAGE_BIN_DESTINATION})

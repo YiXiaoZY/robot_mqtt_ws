@@ -25,7 +25,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--host", default=os.environ.get("WONDERMEET_MQTT_HOST", "192.168.1.128"))
     parser.add_argument("--port", type=int, default=int(os.environ.get("WONDERMEET_MQTT_PORT", "1883")))
-    parser.add_argument("--device", default="HT-004")
+    parser.add_argument("--device", default="HT-001")
     parser.add_argument("--prefix", default=os.environ.get("WONDERMEET_MQTT_TOPIC_PREFIX", "wondermeet/robot"))
     parser.add_argument("--token-file", default=None)
     parser.add_argument("--duration", type=float, default=60.0)

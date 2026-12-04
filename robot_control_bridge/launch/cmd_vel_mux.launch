@@ -1,5 +1,5 @@
 <launch>
-  <!-- mux：手柄与 web 的唯一写入者仲裁 -->
+  <!-- mux：手柄与 web 的唯一写入者仲裁（Mini Pi 版，无 dance 组合键） -->
   <!-- output_enabled=false 时只写 /cmd_vel_mux_dryrun、/joy_msg_mux_dryrun -->
   <arg name="output_enabled" default="false" />
 
@@ -9,9 +9,6 @@
     <param name="web_hold_s" value="0.5" />
     <param name="input_timeout_s" value="0.5" />
     <param name="rearm_neutral_s" value="0.3" />
-    <param name="suppress_action_combo" value="true" />
-    <param name="bridge_status_topic" value="/control_bridge/status" />
-    <param name="bridge_timeout_s" value="3.0" />
     <param name="inputs/cmd_vel_teleop" value="/cmd_vel_teleop" />
     <param name="inputs/joy_msg_teleop" value="/joy_msg_teleop" />
     <param name="inputs/cmd_vel_web" value="/cmd_vel_web" />

@@ -1,9 +1,13 @@
 <?xml version="1.0"?>
 <!--
-  控制链路：仲裁器 + 控制桥。
+  控制链路：仲裁器 + 控制桥（Mini Pi 版）。
   这里有意重复定义节点（而不是 include robot_control_bridge 的 launch），
   目的是能用 launch-prefix 做"等底座就绪"，保证 joy_teleop 已把输出
   切到 /cmd_vel_teleop 之后再让 mux/bridge 起来。
+
+  前置：厂商 /home/hightorque/install/share/sim2real_master/joy.yaml 已用
+  tools/patch_joy_yaml.sh 改过（cmd_vel -> /cmd_vel_teleop、/joy_msg -> /joy_msg_teleop）
+  并重启底座。
 
   顺序：
     1) cmd_vel_mux     先占住 /cmd_vel、/joy_msg 的唯一写入者
@@ -30,11 +34,6 @@
     <param name="web_hold_s" value="0.5"/>
     <param name="input_timeout_s" value="0.5"/>
     <param name="rearm_neutral_s" value="0.3"/>
-
-    <!-- 动作组合键唯一触发源：桥活着时丢弃手柄直送的 lt+rt+dpu 帧 -->
-    <param name="suppress_action_combo" value="true"/>
-    <param name="bridge_status_topic" value="/control_bridge/status"/>
-    <param name="bridge_timeout_s" value="3.0"/>
 
     <param name="inputs/cmd_vel_teleop" value="/cmd_vel_teleop"/>
     <param name="inputs/joy_msg_teleop" value="/joy_msg_teleop"/>

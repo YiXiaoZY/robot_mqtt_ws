@@ -1,13 +1,14 @@
 [Unit]
-Description=WonderMeet robot telemetry bridge (wondermeet/robot/<device>/state)
+Description=WonderMeet robot telemetry bridge (wondermeet/robot/<device>/state) - Mini Pi
 After=network-online.target
 Wants=network-online.target
 
 [Service]
 Type=simple
 WorkingDirectory=/home/hightorque/robot_mqtt_ws
-# ROS 环境必须在这里 source：user manager 不会继承登录 shell 的环境
-ExecStart=/bin/bash -lc 'source /opt/ros/noetic/setup.bash; source /home/hightorque/sim2real/install/setup.bash; source /home/hightorque/robot_mqtt_ws/devel/setup.bash; export PYTHONPATH=/home/hightorque/sim2real/install/lib/python3/dist-packages:$PYTHONPATH; exec roslaunch robot_mqtt_bridge fsm_mqtt.launch'
+# ROS 环境必须在这里 source：user manager 不会继承登录 shell 的环境。
+# Mini Pi 的厂商空间是 ~/install（不是 Plus 的 ~/sim2real/install）。
+ExecStart=/bin/bash -lc 'mkdir -p /home/hightorque/logs; source /opt/ros/noetic/setup.bash; source /home/hightorque/install/setup.bash; source /home/hightorque/robot_mqtt_ws/devel/setup.bash; export PYTHONPATH=/home/hightorque/install/lib/python3/dist-packages:$PYTHONPATH; exec roslaunch robot_mqtt_bridge fsm_mqtt.launch'
 
 # 遥测桥只读：只发 MQTT state，不碰任何运动话题，崩了自动重启无风险
 Restart=always
