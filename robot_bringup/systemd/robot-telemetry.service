@@ -6,6 +6,10 @@ Wants=network-online.target
 [Service]
 Type=simple
 WorkingDirectory=/home/hightorque/robot_mqtt_ws
+# 注意：systemd 在跑任何 Exec* 之前就要打开 StandardOutput 的文件，
+# 所以 ~/logs 必须在部署时就建好（deployment.md 阶段 5），否则服务以
+# 209/STDOUT 反复失败，这里的 mkdir 只是兜底、救不了第一次启动。
+ExecStartPre=/bin/mkdir -p /home/hightorque/logs
 # ROS 环境必须在这里 source：user manager 不会继承登录 shell 的环境。
 # Mini Pi 的厂商空间是 ~/install（不是 Plus 的 ~/sim2real/install）。
 ExecStart=/bin/bash -lc 'mkdir -p /home/hightorque/logs; source /opt/ros/noetic/setup.bash; source /home/hightorque/install/setup.bash; source /home/hightorque/robot_mqtt_ws/devel/setup.bash; export PYTHONPATH=/home/hightorque/install/lib/python3/dist-packages:$PYTHONPATH; exec roslaunch robot_mqtt_bridge fsm_mqtt.launch'

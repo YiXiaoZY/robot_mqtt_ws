@@ -106,6 +106,10 @@ roslaunch robot_bringup robot_bringup.launch base:=false dry_run:=false output_e
 
 ```bash
 loginctl enable-linger $USER
+# systemd 在拉起进程之前就要打开日志文件，所以 ~/logs 必须先存在
+# （单元里的 ExecStartPre mkdir 太晚，救不了 StandardOutput）。不在系统里，
+# 服务会以 209/STDOUT 反复失败。
+mkdir -p ~/logs
 systemctl --user daemon-reload
 systemctl --user enable --now robot-telemetry.service
 systemctl --user enable --now robot-control-bridge.service

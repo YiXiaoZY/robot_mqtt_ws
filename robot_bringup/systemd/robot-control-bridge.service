@@ -15,6 +15,9 @@ StartLimitBurst=3
 [Service]
 Type=simple
 WorkingDirectory=/home/hightorque/robot_mqtt_ws
+# 注意：systemd 打开 StandardOutput 早于任何 Exec*，~/logs 必须在部署时就
+# 建好（deployment.md 阶段 5），这里的 mkdir 只是兜底。
+ExecStartPre=/bin/mkdir -p /home/hightorque/logs
 # 首次部署把 dry_run 改成 true，验证报文与状态门控后再改回 false
 # ExecStartPre：等 rosmaster 就绪（最多 180s）。开机时若与遥测 unit 抢 11311，
 # roslaunch 会 exit 1（Unable to start XML-RPC server, port 11311 is already in use）。
