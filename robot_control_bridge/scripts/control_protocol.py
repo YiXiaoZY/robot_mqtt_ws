@@ -470,6 +470,44 @@ def action_ttl(expires_at, issued_at=None, ttl_seconds=ACTION_TTL_S, now=None):
     return remaining_ttl(expires_at, ttl_seconds, now=now)
 
 
+# ---- 舞毕判定（/sim2real_state_info 状态切换）----
+# 厂商 byd_bb（policy_change_config）的实测序列见 docs/dance1.md §10.3：
+#   running(amp) -> running(lr) -> pre policy change(lr)
+#   -> running(byd_bb) -> [跳舞] -> post policy change(byd_bb)
+#   -> post policy change(amp) -> running(amp)
+WALK_STATES = frozenset(("running", "standing", "standby"))
+DANCE_END_STATE = "post policy change"
+
+
+def dance_end_signal(entries, base_seq, vendor_policy):
+    """从 state_info 历史判断舞是否真的结束，返回信号名或 None。
+
+    entries: [(seq, state, policy), ...]，按到达顺序；只看 seq > base_seq。
+    vendor_policy: 动作自己的策略名（byd_bb）。厂商先报动作策略、再报
+      post policy change / 切回其它策略，才认为舞毕；这样既不会把开场
+      的 pre policy change 当结束，也不会吃上一条动作残留的收尾消息。
+    """
+    dance_started = False
+    for seq, state, policy in entries:
+        if seq <= base_seq:
+            continue
+        if state == DANCE_END_STATE:
+            return "post_policy_change"
+        if vendor_policy and policy == vendor_policy:
+            dance_started = True
+            continue
+        if not policy:
+            # 厂商没给 policy 时退回"离开走路态后又回到走路态"判断
+            if state not in WALK_STATES:
+                dance_started = True
+            elif dance_started:
+                return "back_to_walk:%s" % (state,)
+            continue
+        if dance_started and policy != vendor_policy:
+            return "policy_back:%s" % (policy,)
+    return None
+
+
 def mask_session(session_id):
     """日志里只保留首尾，避免把平台会话号完整打出去。"""
     if not session_id:

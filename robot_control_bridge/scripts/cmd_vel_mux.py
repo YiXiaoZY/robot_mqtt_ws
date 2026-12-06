@@ -4,7 +4,8 @@
 
 仲裁规则：
   - web（控制桥）最近 500ms 内有消息 -> web 优先，手柄消息丢弃
-  - 否则手柄优先；web 切换到手柄后，手柄必须回中 300ms 才恢复，防止跳变
+  - 否则手柄优先；web 交还时若其最后指令是静止（跳舞/急停/待机），手柄立即接管，
+    若 web 正在运动，则手柄必须回中 300ms 才恢复，防止跳变
   - 任何输入静默 >500ms -> 以 20Hz 输出零速（安全兜底）
   - 启动/收到 web 指令时通过 ROS master 校验没有第三方发布者
 
@@ -117,6 +118,9 @@ class CmdVelMux(object):
         self.joy_armed = False
         self.cmd_neutral_since = None
         self.joy_neutral_since = None
+        # web 最近一条速度/摇杆指令，用于判断交还控制时机器人是否本来就在静止
+        self.last_web_twist = None
+        self.last_web_joy_neutral = True
         self.conflict = False
         self.last_conflict_log = 0.0
         self.last_writer_check = 0.0
@@ -177,12 +181,18 @@ class CmdVelMux(object):
         return (now - self.bridge_alive_at) <= self.bridge_timeout
 
     def _on_web_cmd(self, message):
+        self.last_web_twist = (
+            message.linear.x,
+            message.linear.y,
+            message.angular.z,
+        )
         self._on_web()
         if self.conflict:
             return
         self._publish_cmd(message)
 
     def _on_web_joy(self, message):
+        self.last_web_joy_neutral = joy_neutral(message)
         self._on_web()
         if self.conflict:
             return
@@ -203,6 +213,13 @@ class CmdVelMux(object):
             if now - self.last_writer_check > 2.0:
                 self.last_writer_check = now
                 self._check_single_writer()
+
+    def _web_was_idle(self):
+        """web 最后一条速度指令是否静止（跳舞、急停、待机都是这种情况）。"""
+        if self.last_web_twist is None:
+            return True
+        x, y, z = self.last_web_twist
+        return abs(x) < 0.05 and abs(y) < 0.05 and abs(z) < 0.05
 
     def _on_teleop_cmd(self, message):
         now = time.monotonic()
@@ -263,11 +280,22 @@ class CmdVelMux(object):
             was_web = self.mode_web
             if was_web and now - self.last_web > self.web_hold:
                 self.mode_web = False
-                self.cmd_armed = False
-                self.joy_armed = False
+                # 交还时机：web 最后一条速度指令若是静止（跳舞/急停/待机正是如此），
+                # 说明机器人本来就不动，手柄不必再等回中窗口，直接放行。
+                # 手柄流是事件驱动的（joy_node autorepeat_rate=0，只在摇杆变化时发），
+                # 若用户已经把杆推出去，就再也凑不出"连续 0.3s neutral"，
+                # 会表现为舞毕后长时间推杆不动（实测 47s）。
+                idle = self._web_was_idle()
+                self.cmd_armed = idle
+                self.joy_armed = idle and self.last_web_joy_neutral
                 self.cmd_neutral_since = None
                 self.joy_neutral_since = None
-                rospy.loginfo("cmd_vel_mux: web control idle, back to teleop")
+                rospy.loginfo(
+                    "cmd_vel_mux: web control idle, back to teleop (%s)",
+                    "armed immediately, web was commanding zero"
+                    if idle
+                    else "waiting for neutral re-arm, web was moving",
+                )
                 handover = True
             else:
                 handover = False

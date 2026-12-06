@@ -247,5 +247,56 @@ class RawJoyAdapterTest(unittest.TestCase):
         self.assertFalse(adapter.combo_active(Msg()))
 
 
+class TestDanceEndSignal(unittest.TestCase):
+    """舞毕判定：以厂商 /sim2real_state_info 状态切换为准（docs/dance1.md §10）。"""
+
+    VENDOR = "byd_bb"
+
+    # 2026-12-01 11:32 日志里的真实开场序列
+    START = [
+        (10, "running", "amp"),
+        (11, "running", "lr"),
+        (12, "pre policy change", "lr"),
+        (13, "running", "byd_bb"),
+    ]
+
+    def test_not_finished_while_dancing(self):
+        self.assertIsNone(
+            proto.dance_end_signal(self.START, 10, self.VENDOR)
+        )
+
+    def test_post_policy_change_ends(self):
+        entries = self.START + [(14, "post policy change", "byd_bb")]
+        self.assertEqual(
+            proto.dance_end_signal(entries, 10, self.VENDOR),
+            "post_policy_change",
+        )
+
+    def test_policy_switch_back_ends(self):
+        entries = self.START + [(14, "running", "amp")]
+        self.assertEqual(
+            proto.dance_end_signal(entries, 10, self.VENDOR), "policy_back:amp"
+        )
+
+    def test_stale_message_before_baseline_is_ignored(self):
+        entries = [(5, "post policy change", "byd_bb")] + self.START
+        self.assertIsNone(proto.dance_end_signal(entries, 10, self.VENDOR))
+
+    def test_no_state_info(self):
+        self.assertIsNone(proto.dance_end_signal([], 0, self.VENDOR))
+
+    def test_fallback_without_policy_name(self):
+        entries = [(20, "traj series", ""), (21, "running", "")]
+        self.assertEqual(
+            proto.dance_end_signal(entries, 19, self.VENDOR),
+            "back_to_walk:running",
+        )
+
+    def test_standing_is_walk_state(self):
+        # 动作前后都可能是 standing，不能把它当"动作开始"
+        entries = [(20, "standing", ""), (21, "standing", "")]
+        self.assertIsNone(proto.dance_end_signal(entries, 19, self.VENDOR))
+
+
 if __name__ == "__main__":
     unittest.main()

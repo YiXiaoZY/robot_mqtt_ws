@@ -114,8 +114,12 @@ actions:
   pulse_period_s: 0.06
   zero_hold_s: 0.25        # 动作前零速保持
   dance_1:
-    duration_s: 30.0       # 动作锁窗口（待实测标定）
+    duration_s: 30.0       # 兜底窗口（正常由厂商状态判定舞毕）
     max_s: 45.0
+    state_detect: true     # true = 用 /sim2real_state_info 状态切换判舞毕（§10）
+    vendor_policy: "byd_bb"
+    min_hold_s: 0.5        # 注入后至少观察这么久再接受结束信号
+  release_hold_s: 1.5      # 动作结束后立即释放 web 优先；平台近 N 秒有指令则保留
 
 joy:
   enabled: true
@@ -215,8 +219,14 @@ action dance-1 END source=platform ok=False reason=bad_state:'init' duration=0.2
 1. **dance-1 不可中止**：平台 `stop` 期间厂商策略继续跳完（最长 ~30s 量级）。
    需要"立即停"时只能物理急停/断电。若平台要求 stop 立刻静止，需要厂商提供
    "中止当前 policy" 的接口（service/按键），本侧无法绕过。
-2. **动作时长未实测**：`motion_len 1000.2` 帧与厂商控制频率对应关系未知，
-   `duration_s: 30.0` 是估计值；联调时按 `action ... END duration=..` 日志标定。
+2. **动作时长以厂商状态为准（2026-12-06 已修，见 §10）**：byd_bb =
+   `motion_len 1000.2` 帧 @ `rl_ctrl_f: 50` ≈ 20s；此前固定等 30s 窗口再等
+   `session_idle` 3s，舞毕后手柄被压 15s 左右。现在舞毕由
+   `/sim2real_state_info`（`post policy change` / 策略切回走路）判定，
+   `duration_s: 30.0` 只作兜底。
+7. **舞毕放权不抢平台**：动作结束后若平台在 `release_hold_s`（1.5s）内下发过
+   指令（管理员接管中），则保持 web 优先、不把会话交还手柄；手柄空闲时立刻
+   交还（mux `web_hold` 0.5s + 回中 0.3s 后生效）。
 3. **桥挂掉的降级**：心跳超时后 mux 恢复手柄原帧直通，此时手柄触发不经过
    `run_action`（无动作锁、无 start/end 日志），这是为了不让动作功能依赖桥存活。
 4. **`/sim2real_state_info` 是事件式 latched**：状态值滞后于真实 FSM 数百 ms，
@@ -445,3 +455,72 @@ POST /control/commands {state: stand}   -> 200 accepted seq=2
 
 `test/test_protocol.py` / `test/test_action.py` / `test/test_state_fallback.py` 共 51 条通过；
 `py_compile` 通过。
+
+---
+
+## 10. 舞毕判定：用厂商状态切换替代固定 30s 窗口（2026-12-06 修复）
+
+### 10.1 现象
+
+手柄触发跳舞后，**20~30s 手柄完全失控**（不是手柄闲置/死区函数），舞跳完了
+还要等几秒才能接管。
+
+### 10.2 根因（时间叠加）
+
+| 来源 | 时长 | 说明 |
+| --- | --- | --- |
+| 桥 action 锁窗口 | `duration_s: 30.0` | `_run_action` 固定等满，不看厂商是否跳完 |
+| 桥 web 会话 | `session_idle_s: 3.0` | 动作结束后还要 3s 无操作才 `active=False` |
+| mux web 优先 | `web_hold_s: 0.5` | web 静默 0.5s 后才退回手柄 |
+| mux 回中重装 | `rearm_neutral_s: 0.3` | 手柄须回中 0.3s 才恢复 |
+
+合计约 33s，而 byd_bb 本体只有约 20s（`motion_len 1000.2` 帧 @ `rl_ctrl_f: 50`）。
+
+### 10.3 关键证据：厂商状态切换序列
+
+`/home/hightorque/.ros/log/*/fsm_mqtt_bridge-1.log`（2026-12-01 11:32，
+`byd_small_kick` 完整生命周期）显示 `/sim2real_state_info` 每次策略切换都发布：
+
+```text
+running (policy=amp)                     稳态走路
+running (policy=lr)                      动作准备
+pre policy change (policy=lr)
+running (policy=byd_small_kick)          动作开始
+post policy change (policy=byd_small_kick)   动作结束（厂商自己的标记）
+post policy change (policy=amp)
+running (policy=amp)                     回到走路
+```
+
+所以**不需要猜时长**：`state == "post policy change"` 就是舞毕信号。
+
+### 10.4 改动
+
+- `control_bridge.py`
+  - `_on_state_info` 记录 `(seq, monotonic, state, policy, policy_file)` 到
+    `state_history`（deque 64），供动作期间回溯。
+  - 新增 `_state_baseline()` / `_dance_end_signal()`：只看注入之后的新消息，
+    命中 `post policy change` 或"动作策略切回其它策略"即返回结束信号。
+  - `_run_action` 等待循环从"固定 deadline"改为"事件优先 + deadline 兜底"，
+    `time.sleep(0.05)`，并把 `end_signal` 写进日志与 `/control_bridge/status`。
+  - `finally` 里若平台最近 `release_hold_s`(1.5s) 内没有指令，**立即**
+    `active=False`（不等 `session_idle`），mux 0.5s 后把控制权交回手柄；
+    平台已接管则保持 web 优先，不抢控制。
+  - `"init"` 占位态不再当作权威状态：`_state_source`/`_state_trusted`/
+    `_current_state` 都回落 `/fsm_state`（顺带修掉 master 重启后
+    `action ... rejected, robot state='init'` 的问题）。
+- `config/control_bridge.yaml`：新增 `dance_1.state_detect`、`vendor_policy`、
+  `min_hold_s`、`actions.release_hold_s`。
+- `/control_bridge/status` 新增 `policy` 字段，`action.end` 暴露本次结束信号。
+
+### 10.5 预期效果与验证
+
+- 舞毕后到"手柄能动"：原来的 ~15s 尾巴 → **0.5~1s**（mux `web_hold` + 回中）。
+- 验证看日志：
+  ```text
+  control bridge: action dance-1 END source=joystick ok=True reason=None end=post_policy_change duration=20.xxxs
+  control bridge: action dance-1 over -> web session released, teleop takes over once mux web_hold expires
+  ```
+  `end=window_timeout` 说明没收到厂商状态切换（厂商升级了状态名/没发），
+  此时行为退回老的 30s 窗口（安全，只是慢）。
+- 单测：`test/test_action.py` 覆盖 `_dance_end_signal` 的 6 种序列
+  （开场、post policy change、策略切回、残留旧消息、无状态、无 policy 兜底）。

@@ -10,6 +10,7 @@
   - stop: 回调线程内立即置停；独立线程 20Hz 输出零速（800ms 看门狗）
 """
 
+import collections
 import json
 import os
 import queue
@@ -29,6 +30,9 @@ from sim2real_msg.msg import Joy, StateInfo
 
 import control_protocol as proto
 from joy_combo import ComboDetector, RawJoyAdapter
+
+# 厂商只在启动时播一次的 "init" 占位态，不能当"已知状态"用（见 docs/dance1.md §10.4）
+UNKNOWN_STATES = frozenset(("", "init"))
 
 
 def load_token():
@@ -152,6 +156,27 @@ class ControlBridge(object):
             rospy.get_param("~actions/dance_1/duration_s", 30.0)
         )
         self.dance_max = float(rospy.get_param("~actions/dance_1/max_s", 45.0))
+        # 舞毕判定（2026-12-06）：byd_bb = 1000.2 帧 @ rl_ctrl_f=50Hz ≈ 20s，
+        # 之前固定等 duration_s(30s) + session_idle(3s)，舞毕后手柄还被压十几秒。
+        # 现在以厂商 /sim2real_state_info 的状态切换为准：
+        #   running(policy=byd_bb) -> post policy change -> running(policy=amp)
+        # 收到结束信号立即释放动作锁与 web 优先权；完全收不到状态切换时才退回固定窗口。
+        self.dance_state_detect = bool(
+            rospy.get_param("~actions/dance_1/state_detect", True)
+        )
+        self.dance_vendor_policy = rospy.get_param(
+            "~actions/dance_1/vendor_policy", "byd_bb"
+        )
+        # 注入后先观察一小段，避免把上一条动作残留的 post policy change 当舞毕
+        self.dance_min_hold = float(
+            rospy.get_param("~actions/dance_1/min_hold_s", 0.5)
+        )
+        # 动作结束后立刻把手柄交还（不再等 session_idle）；平台刚下发过指令
+        # （管理员已接管）则保持 web 优先，避免和平台抢控制。
+        self.action_release_hold = float(
+            rospy.get_param("~actions/release_hold_s", 1.5)
+        )
+        self.last_platform_cmd_at = 0.0
 
         # ---------------- 手柄组合键 ----------------
         self.joy_enabled = bool(rospy.get_param("~joy/enabled", True))
@@ -197,6 +222,12 @@ class ControlBridge(object):
         self.robot_state = None
         self.fsm_code = None
         self.fsm_at = 0.0
+        # /sim2real_state_info 全量快照：舞毕判定依赖厂商的状态切换
+        # （policy=amp -> lr/pre policy change -> byd_bb -> post policy change -> amp）
+        self.policy_name = ""
+        self.policy_file = ""
+        self.state_info_seq = 0
+        self.state_history = collections.deque(maxlen=64)
         self.log_state_source = RateLimitedLog(60.0)
 
         self.active = False
@@ -404,6 +435,8 @@ class ControlBridge(object):
             return
 
         self._check_clock_skew(command)
+        # 最近一次平台指令时刻：动作结束后据此判断"管理员是否已接管"
+        self.last_platform_cmd_at = time.monotonic()
 
         if command["action"] == proto.ACTION_STOP:
             self._handle_stop(command)
@@ -684,9 +717,12 @@ class ControlBridge(object):
                 return result
 
             # 4) 有界等待：dance-1 动作本体由厂商策略执行，桥上不干预，
-            #    期间以 20Hz 零速保持会话活跃（mux 处于 web 优先，屏蔽手柄帧）
+            #    期间以 20Hz 零速保持会话活跃（mux 处于 web 优先，屏蔽手柄帧）。
+            #    结束条件优先看厂商状态切换（舞毕立刻放权），固定窗口只作兜底。
             window = min(self.dance_max, max(self.dance_duration, 0.5))
             deadline = started + window
+            baseline = self._state_baseline()
+            signal = None
             while True:
                 if self._action_aborted(serial):
                     result["reason"] = "aborted_by_stop"
@@ -697,11 +733,35 @@ class ControlBridge(object):
                         action_id,
                     )
                     break
+                if (
+                    self.dance_state_detect
+                    and time.monotonic() - started >= self.dance_min_hold
+                ):
+                    signal = self._dance_end_signal(baseline)
+                    if signal:
+                        result["ok"] = True
+                        break
                 if time.monotonic() >= deadline:
                     result["ok"] = True
                     break
                 self._touch_zero_activity()
-                time.sleep(0.1)
+                time.sleep(0.05)
+            result["end_signal"] = signal or "window_timeout"
+            if signal:
+                rospy.loginfo(
+                    "control bridge: action %s done by vendor state (%s) after %.2fs",
+                    action_id,
+                    signal,
+                    time.monotonic() - started,
+                )
+            else:
+                rospy.logwarn(
+                    "control bridge: action %s hit %.1fs window without a vendor "
+                    "state change (policy=%r); releasing to teleop anyway",
+                    action_id,
+                    window,
+                    baseline[2],
+                )
 
             result["ok"] = result["reason"] is None
             return result
@@ -712,8 +772,23 @@ class ControlBridge(object):
         finally:
             # 收尾：补一条全零 joy 帧，避免厂商侧残留“按住”状态
             self._send_neutral_joy()
+            now = time.monotonic()
+            released = False
             with self.lock:
-                self.last_activity = time.monotonic()
+                self.last_activity = now
+                # 舞毕立刻把手柄交还：不再等 session_idle(3s)。平台刚下发过
+                # 指令（管理员已接管）则保持 web 优先，避免和平台抢控制。
+                if now - self.last_platform_cmd_at >= self.action_release_hold:
+                    released = self.active
+                    self.active = False
+                    self.session_end_at = 0.0
+                    self.motion_state = "idle"
+            if released:
+                rospy.loginfo(
+                    "control bridge: action %s over -> web session released, "
+                    "teleop takes over once mux web_hold expires",
+                    action_id,
+                )
             result["ended_at"] = time.time()
             result["duration_s"] = time.monotonic() - started
             if self.action_info is not None and self.action_info.get("source") == source:
@@ -721,11 +796,13 @@ class ControlBridge(object):
                 self.action_info["result"] = result.get("reason")
                 self.action_info["duration_s"] = result["duration_s"]
             rospy.loginfo(
-                "control bridge: action %s END source=%s ok=%s reason=%s duration=%.2fs",
+                "control bridge: action %s END source=%s ok=%s reason=%s end=%s "
+                "duration=%.2fs",
                 action_id,
                 source,
                 result["ok"],
                 result["reason"],
+                result.get("end_signal"),
                 result["duration_s"],
             )
             self._publish_status(force=True)
@@ -1155,7 +1232,10 @@ class ControlBridge(object):
                 "phase": info.get("phase"),
                 "duration_s": round(float(info.get("duration_s") or 0.0), 2),
                 "result": info.get("result"),
+                # 舞毕判定结果：post_policy_change / policy_back:* / window_timeout
+                "end": info.get("end_signal"),
             },
+            "policy": self.policy_name or None,
             "joy": self.detector.stats(),
         }
         text = json.dumps(payload, sort_keys=True)
@@ -1167,8 +1247,51 @@ class ControlBridge(object):
 
     # ---------------------------------------------------------------- helper
     def _on_state_info(self, message):
+        state = (message.state or "").strip()
+        policy = message.policy_name or ""
+        policy_file = message.policy_file_name or ""
         with self.state_lock:
+            changed = state != (self.robot_state or "") or policy != self.policy_name
             self.robot_state = message.state
+            self.policy_name = policy
+            self.policy_file = policy_file
+            self.state_info_seq += 1
+            self.state_history.append(
+                (self.state_info_seq, time.monotonic(), state, policy, policy_file)
+            )
+        if changed:
+            rospy.loginfo(
+                "control bridge: state_info state=%r policy=%r file=%r",
+                state,
+                policy,
+                policy_file,
+            )
+
+    def _state_baseline(self):
+        """动作注入时刻的状态快照，用于只看"之后"的厂商状态切换。"""
+        with self.state_lock:
+            return (
+                self.state_info_seq,
+                (self.robot_state or "").strip(),
+                self.policy_name,
+                self.policy_file,
+            )
+
+    def _dance_end_signal(self, baseline):
+        """舞是否真的结束（以厂商状态机为准），返回信号名或 None。
+
+        判定细节在 control_protocol.dance_end_signal（纯逻辑、有单测）；
+        这里只负责把 state_info 历史裁成 (seq, state, policy) 交给它。
+        """
+        base_seq = baseline[0]
+        with self.state_lock:
+            history = list(self.state_history)
+        entries = [
+            (seq, state, policy) for seq, _at, state, policy, _file in history
+        ]
+        return proto.dance_end_signal(
+            entries, base_seq, self.dance_vendor_policy
+        )
 
     def _on_fsm(self, message):
         changed = False
@@ -1188,7 +1311,9 @@ class ControlBridge(object):
             state = self.robot_state
             code = self.fsm_code
             at = self.fsm_at
-        if state:
+        # 厂商只在开机时播一次的 "init" 占位态不能当权威状态用，
+        # 否则 master 重启后桥会一直卡在 init、拒绝一切动作与站立指令。
+        if state and state not in UNKNOWN_STATES:
             return "state_info"
         if (
             proto.fsm_fallback_state(
@@ -1209,14 +1334,14 @@ class ControlBridge(object):
         所以带姿态语义的指令（stand）不能拿兜底值当判据，否则会把蹲姿当 running。
         """
         with self.state_lock:
-            return bool(self.robot_state)
+            return bool(self.robot_state) and self.robot_state not in UNKNOWN_STATES
 
     def _current_state(self):
         with self.state_lock:
             state = self.robot_state
             code = self.fsm_code
             at = self.fsm_at
-        if state:
+        if state and state not in UNKNOWN_STATES:
             return state
         fallback = proto.fsm_fallback_state(
             code,

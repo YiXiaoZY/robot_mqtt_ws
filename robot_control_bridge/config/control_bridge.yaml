@@ -61,10 +61,21 @@ actions:
   # 动作启动前先给 0.25s 零速，确保没有残留速度
   zero_hold_s: 0.25
   dance_1:
-    # 厂商 byd_bb：motion_len 1000.2 帧、loop=false、back_to_walk=true。
-    # 30s 为初值，联调时按实测时长标定（到点只释放动作锁，不下发任何停止）。
+    # 厂商 byd_bb：motion_len 1000.2 帧 @ rl_ctrl_f 50Hz ≈ 20s、loop=false、
+    # back_to_walk=true。duration_s/max_s 只作兜底窗口：
+    # 正常情况下以 /sim2real_state_info 的状态切换判定舞毕（post policy change /
+    # 动作策略切回走路策略），收到即释放动作锁，手柄立刻接管。
     duration_s: 30.0
     max_s: 45.0
+    # true = 用厂商状态切换判定舞毕；false = 老行为（固定等 duration_s）
+    state_detect: true
+    # 厂商 this 动作的策略名（/sim2real_state_info.policy_name）
+    vendor_policy: "byd_bb"
+    # 注入后至少观察这么久再接受结束信号，防止误吃上一条动作残留的状态
+    min_hold_s: 0.5
+  # 动作结束后立刻把手柄交还（不再等 session_idle_s）；
+  # 但若平台在最近这么多秒内下发过指令（管理员接管中），则保持 web 优先
+  release_hold_s: 1.5
 
 # 手柄组合键 lt+rt+十字键上（需求 6.4）。
 # 默认订阅映射后的 /joy_msg_teleop：厂商判定的是 sim2real_msg/Joy 上的精确值
